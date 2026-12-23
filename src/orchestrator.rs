@@ -1,1 +1,1697 @@
-// Coordinator-owned integration module (implemented after parallel module wave).
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tracing::{debug, info, warn};
+
+use crate::ai::http::{
+    AiHttpClient, DecisionAnswer, DecisionInput, DecisionQuestion, DecisionRequest, PlanContent,
+    PlanPart, PlanRequest, ToolCallRequest,
+};
+use crate::ai::live::{LiveClient, LiveConfig, LiveEvent};
+use crate::ai::{desktop_tool_declarations, parse_desktop_action, system_prompt_bilingual};
+use crate::audit::AuditLog;
+use crate::config::{audit_log_path, load_config, save_config};
+use crate::fast_path::{FastCommand, FastPathContext, parse as parse_fast_path};
+use crate::safety::{
+    ApprovalStore, DEFAULT_REVIEW_TIMEOUT_MS, HeldTracker, SafetyGate, classify_risk,
+    escape_visible, run_ps_cmdlet,
+};
+use crate::types::{
+    AxNode, BuddyConfig, BuddyError, DesktopAction, OrchestratorState, Origin, RectPx, Result,
+    ReviewDecision, ReviewRequest, RiskCategory, SafetyPreset, ScreenFrame, TaintState, Verdict,
+};
+use crate::win::audio::{AudioCapture, AudioDeviceInfo, AudioPlayer, list_audio_devices, rms_energy};
+use crate::win::capture::{ScreenCapture, capture_monitor_gdi_fallback};
+use crate::win::com::display_rects;
+use crate::win::consent::show_consent_modal_with_external;
+use crate::win::frame::{crop_bgra, patch_matches};
+use crate::win::hooks::{HotkeyEvent, InputMonitor};
+use crate::win::input::{execute_action, open_known_app, open_safe_url};
+use crate::win::keys::{HeldLayout, send_inputs};
+use crate::win::overlay::{OverlayHandle, UiCommand};
+use crate::win::privacy::is_protected_app;
+use crate::win::uia::{LOOKUP_TIME_CAP_MS, UiaClient, resolve_target};
+use crate::win::winlist::{find_window_by_title_or_app, foreground_window};
+
+const MAX_PLAN_STEPS: usize = 12;
+const ANSWERED_CALLS_CAP: usize = 64;
+const POST_ALLOW_SETTLE_MS: u64 = 85;
+const PATCH_L1_THRESHOLD: u32 = 84;
+const PTT_RMS_SPEECH_THRESHOLD: f32 = 0.012;
+const FALLBACK_TTS_VOICE: &str = "Puck";
+
+/// Bounded FIFO deduplication ring for Live `toolCall` IDs (prevents replay clicks).
+#[derive(Debug, Default)]
+pub struct AnsweredCallRing {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl AnsweredCallRing {
+    pub fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    pub fn insert(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        if self.set.contains(&id) {
+            return;
+        }
+        if self.order.len() >= ANSWERED_CALLS_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(id.clone());
+        self.order.push_back(id);
+    }
+}
+
+/// Core desktop orchestrator wiring Overlay, InputMonitor, Capture, UIA, Audio, Safety, Audit,
+/// Fast-Path, and AIStudio2API HTTP + Bidi WebSocket sessions.
+pub struct Orchestrator {
+    config: BuddyConfig,
+    state: OrchestratorState,
+    http: AiHttpClient,
+    live_client: LiveClient,
+    overlay: OverlayHandle,
+    ui_rx: mpsc::Receiver<UiCommand>,
+    monitor: InputMonitor,
+    capture: Option<ScreenCapture>,
+    uia: UiaClient,
+    audio_player: Option<AudioPlayer>,
+    audit: Option<AuditLog>,
+    approvals: ApprovalStore,
+    safety_held: HeldTracker,
+    input_held: HeldLayout,
+    fast_ctx: FastPathContext,
+    answered_calls: AnsweredCallRing,
+    pending_consent: Arc<std::sync::Mutex<Option<ReviewDecision>>>,
+    cancel_flag: Arc<AtomicBool>,
+    ptt_session: Option<PttHandle>,
+    live_session: Option<LiveHandle>,
+    last_frame: Option<ScreenFrame>,
+    last_live_speech_at: Instant,
+    fxsound_active: bool,
+    status_note: String,
+}
+
+struct PttHandle {
+    capture: AudioCapture,
+    pcm_tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+    result_rx: tokio::sync::oneshot::Receiver<Result<String>>,
+    stop_flag: Arc<AtomicBool>,
+    forward_task: tokio::task::JoinHandle<()>,
+}
+
+struct LiveHandle {
+    capture: AudioCapture,
+    event_rx: tokio::sync::mpsc::Receiver<LiveEvent>,
+    cmd_tx: tokio::sync::mpsc::Sender<LiveOutCmd>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+enum LiveOutCmd {
+    Frame(Vec<u8>),
+    ToolResponseWithFrame {
+        id: String,
+        name: String,
+        response: Value,
+        jpeg: Vec<u8>,
+    },
+    ToolResponse {
+        id: String,
+        name: String,
+        response: Value,
+    },
+    Close,
+}
+
+impl Orchestrator {
+    pub async fn start(config_override: Option<BuddyConfig>) -> Result<Self> {
+        let config = match config_override {
+            Some(c) => c,
+            None => load_config()?,
+        };
+        let http = AiHttpClient::from_config(&config)?;
+        let live_client = LiveClient::from_config(&config)?;
+
+        let (mics, speakers) = list_audio_devices();
+        let fxsound_active = effective_speaker_is_fxsound(config.speaker_device_name.as_deref(), &speakers);
+
+        let (overlay, ui_rx) = OverlayHandle::spawn(config.clone())?;
+        overlay.set_audio_devices(mics, speakers);
+        overlay.set_mode(config.control_mode);
+        overlay.set_state(
+            OrchestratorState::Idle,
+            if fxsound_active {
+                "Idle (FxSound echo guard on)"
+            } else {
+                "Idle"
+            },
+        );
+
+        let monitor = InputMonitor::start()?;
+        // Initialize UIA first so COM MTA is active on this thread before WGC/WIC setup.
+        let uia = UiaClient::new()?;
+        let capture = match ScreenCapture::new() {
+            Ok(cap) => Some(cap),
+            Err(err) => {
+                warn!(%err, "WGC screen capture init failed; using GDI fallback");
+                None
+            }
+        };
+        let audio_player = Some(AudioPlayer::new(config.speaker_device_name.clone()));
+
+        let audit = if config.audit_log_enabled {
+            match AuditLog::open(audit_log_path()) {
+                Ok(log) => Some(log),
+                Err(err) => {
+                    warn!(%err, "failed to open audit log");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if fxsound_active {
+            warn!("default render device is FxSound; EchoGuard 200 ms hang time enabled");
+        }
+
+        let status_note = match http.health_check().await {
+            Ok(st) => {
+                info!(
+                    version = %st.version,
+                    ready = st.ready,
+                    accounts_ready = st.accounts_ready,
+                    accounts_total = st.accounts_total,
+                    "connected to AIStudio2API"
+                );
+                format!("Ready ({}/{} acct)", st.accounts_ready, st.accounts_total)
+            }
+            Err(err) => {
+                warn!(%err, "AIStudio2API health check failed at startup");
+                "Offline (fast-path only)".to_string()
+            }
+        };
+        overlay.set_state(OrchestratorState::Idle, &status_note);
+
+        Ok(Self {
+            config,
+            state: OrchestratorState::Idle,
+            http,
+            live_client,
+            overlay,
+            ui_rx,
+            monitor,
+            capture,
+            uia,
+            audio_player,
+            audit,
+            approvals: ApprovalStore::new(),
+            safety_held: HeldTracker::default(),
+            input_held: HeldLayout::default(),
+            fast_ctx: FastPathContext::default(),
+            answered_calls: AnsweredCallRing::default(),
+            pending_consent: Arc::new(std::sync::Mutex::new(None)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            ptt_session: None,
+            live_session: None,
+            last_frame: None,
+            last_live_speech_at: Instant::now(),
+            fxsound_active,
+            status_note,
+        })
+    }
+
+    /// Runs the main event loop until Ctrl+C or fatal exit.
+    pub async fn run(&mut self) -> Result<()> {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        let mut frame_timer = tokio::time::interval(Duration::from_secs(1));
+        let mut shutdown = std::pin::pin!(tokio::signal::ctrl_c());
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    info!("Ctrl+C received; shutting down Buddy");
+                    self.emergency_stop("shutdown").await;
+                    break;
+                }
+                _ = tick.tick() => {
+                    self.process_tick().await;
+                }
+                _ = frame_timer.tick() => {
+                    if self.live_session.is_some() {
+                        self.push_live_frame().await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_tick(&mut self) {
+        // 1. Check global Esc x2 / lost-hooks kill switch first.
+        if self.monitor.escape_kill_triggered() {
+            let reason = if self.monitor.is_lost() {
+                "hooks_lost"
+            } else {
+                "esc_double_tap"
+            };
+            self.monitor.clear_kill();
+            self.emergency_stop(reason).await;
+            return;
+        }
+
+        // 2. Process global hotkeys (Ctrl+Space PTT, Ctrl+Shift+Space Live toggle).
+        for hk in self.monitor.hotkey_events() {
+            match hk {
+                HotkeyEvent::PttDown => {
+                    if self.live_session.is_none()
+                        && let Err(err) = self.start_ptt().await
+                    {
+                        warn!(%err, "failed to start PTT");
+                        self.set_state(OrchestratorState::Idle, format!("Mic err: {err}"));
+                    }
+                }
+                HotkeyEvent::PttUp => {
+                    if self.ptt_session.is_some() {
+                        self.finish_ptt().await;
+                    }
+                }
+                HotkeyEvent::LiveToggle => {
+                    self.toggle_live().await;
+                }
+            }
+        }
+
+        // 3. Process floating bar & Settings UI commands.
+        let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
+        for cmd in ui_cmds {
+            match cmd {
+                UiCommand::ToggleMode(mode) => {
+                    self.config.control_mode = mode;
+                    self.overlay.set_mode(mode);
+                    let _ = save_config(&self.config);
+                    self.log_audit(
+                        "mode_change",
+                        Origin::Owner,
+                        TaintState::Clean,
+                        &Verdict::Allow,
+                        &format!("control mode -> {mode:?}"),
+                        &json!({ "mode": mode }),
+                    );
+                }
+                UiCommand::ToggleLive => {
+                    self.toggle_live().await;
+                }
+                UiCommand::StartPtt => {
+                    if self.ptt_session.is_some() {
+                        self.finish_ptt().await;
+                    } else if let Err(err) = self.start_ptt().await {
+                        self.set_state(OrchestratorState::Idle, format!("Mic err: {err}"));
+                    }
+                }
+                UiCommand::StopAll => {
+                    self.emergency_stop("ui_stop_button").await;
+                }
+                UiCommand::OpenSettings => {
+                    self.overlay.open_settings();
+                }
+                UiCommand::SubmitText(text) => {
+                    self.handle_user_utterance(text, Origin::Owner).await;
+                }
+                UiCommand::SaveConfig(new_cfg) => {
+                    let prev_url = self.config.aistudio_url.clone();
+                    let prev_preset = self.config.safety_preset;
+                    if new_cfg.safety_preset == SafetyPreset::Free
+                        && prev_preset != SafetyPreset::Free
+                    {
+                        info!("Free preset enabled for current session only");
+                    }
+                    let prev_speaker = self.config.speaker_device_name.clone();
+                    if new_cfg.aistudio_url != prev_url {
+                        self.approvals.on_connection_change();
+                    }
+                    if new_cfg.safety_preset != prev_preset {
+                        self.approvals.on_preset_change();
+                    }
+                    if let Ok(h) = AiHttpClient::from_config(&new_cfg) {
+                        self.http = h;
+                    }
+                    if let Ok(l) = LiveClient::from_config(&new_cfg) {
+                        self.live_client = l;
+                    }
+                    if new_cfg.speaker_device_name != prev_speaker {
+                        self.audio_player =
+                            Some(AudioPlayer::new(new_cfg.speaker_device_name.clone()));
+                    }
+                    let (_, spk_list) = list_audio_devices();
+                    self.fxsound_active = effective_speaker_is_fxsound(
+                        new_cfg.speaker_device_name.as_deref(),
+                        &spk_list,
+                    );
+                    self.config = new_cfg.clone();
+                    self.overlay.set_mode(self.config.control_mode);
+                    self.overlay.set_config(new_cfg);
+                    let _ = save_config(&self.config);
+                    self.log_audit(
+                        "config_saved",
+                        Origin::Owner,
+                        TaintState::Clean,
+                        &Verdict::Allow,
+                        "settings updated",
+                        &json!({
+                            "preset": self.config.safety_preset,
+                            "control_mode": self.config.control_mode,
+                            "voice_mode": self.config.voice_mode,
+                            "aistudio_url": self.config.aistudio_url,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // 4. Check PTT completion if active.
+        let ptt_done = self
+            .ptt_session
+            .as_ref()
+            .map(|p| p.forward_task.is_finished())
+            .unwrap_or(false);
+        if ptt_done {
+            self.finish_ptt().await;
+        }
+
+        // 5. Drain active Live session events + idle timeout (and revert Free preset on idle).
+        if self.live_session.is_some() {
+            if let Some(player) = &self.audio_player
+                && !player.is_playing()
+                && let Some(live) = &self.live_session
+            {
+                live.capture.on_ai_done();
+            }
+            if self.last_live_speech_at.elapsed()
+                > Duration::from_secs(self.config.live_idle_timeout_secs)
+            {
+                info!("Live session idle timeout reached; closing");
+                self.stop_live().await;
+                self.revert_free_preset("live_idle_timeout");
+                self.set_state(OrchestratorState::Idle, "Live idle timeout");
+            } else {
+                self.poll_live_events().await;
+            }
+        }
+    }
+
+    async fn emergency_stop(&mut self, reason: &str) {
+        warn!(reason, "EMERGENCY STOP triggered");
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.release_all_held();
+        self.approvals.invalidate_all();
+        if let Some(p) = self.ptt_session.take() {
+            p.stop_flag.store(true, Ordering::SeqCst);
+            p.forward_task.abort();
+            drop(p.capture);
+        }
+        self.stop_live().await;
+        if let Some(player) = &self.audio_player {
+            player.cut();
+        }
+        self.revert_free_preset(reason);
+        self.overlay.clear_visuals();
+        self.set_state(OrchestratorState::Stopped, format!("Stopped ({reason})"));
+        self.log_audit(
+            "emergency_stop",
+            Origin::Owner,
+            TaintState::Clean,
+            &Verdict::Allow,
+            &format!("emergency stop: {reason}"),
+            &json!({ "reason": reason }),
+        );
+        self.cancel_flag.store(false, Ordering::SeqCst);
+    }
+
+    fn revert_free_preset(&mut self, reason: &str) {
+        if self.config.safety_preset == SafetyPreset::Free {
+            self.config.safety_preset = SafetyPreset::Personal;
+            self.approvals.on_preset_change();
+            self.overlay.set_config(self.config.clone());
+            self.log_audit(
+                "preset_reverted",
+                Origin::Owner,
+                TaintState::Clean,
+                &Verdict::Allow,
+                &format!("Free preset reverted to Personal ({reason})"),
+                &json!({ "reason": reason }),
+            );
+        }
+    }
+
+    fn release_all_held(&mut self) {
+        let inputs = self.input_held.clear_and_build_release_inputs();
+        if !inputs.is_empty() {
+            let _ = send_inputs(&inputs);
+        }
+        self.safety_held.release_all();
+    }
+
+    fn set_state(&mut self, state: OrchestratorState, text: impl Into<String>) {
+        let msg = text.into();
+        self.state = state;
+        self.status_note = msg.clone();
+        self.overlay.set_state(state, msg);
+    }
+
+    fn capture_screen(&mut self) -> Result<ScreenFrame> {
+        let frame = if let Some(cap) = self.capture.as_mut() {
+            match cap.capture_frame(0, self.config.max_frame_edge, self.config.jpeg_quality) {
+                Ok(f) => f,
+                Err(err) => {
+                    warn!(%err, "WGC capture failed; retrying via GDI fallback");
+                    self.capture_gdi_fallback()?
+                }
+            }
+        } else {
+            self.capture_gdi_fallback()?
+        };
+        self.last_frame = Some(frame.clone());
+        Ok(frame)
+    }
+
+    fn capture_gdi_fallback(&self) -> Result<ScreenFrame> {
+        let rect = display_rects()
+            .into_iter()
+            .next()
+            .ok_or_else(|| BuddyError::Capture("no active display found".into()))?;
+        // Fail closed: snapshot windows BEFORE and AFTER BitBlt, aborting if EnumWindows fails.
+        let before_wins = crate::win::winlist::try_enumerate_windows()?;
+        let mut hide = crate::win::privacy::compute_visible_blackout_rects(&before_wins, rect);
+        let mut bgra = capture_monitor_gdi_fallback(rect)?;
+        let after_wins = crate::win::winlist::try_enumerate_windows()?;
+        hide.extend(crate::win::privacy::compute_visible_blackout_rects(&after_wins, rect));
+        crate::win::privacy::blackout_rects(&mut bgra, rect, &hide);
+        let (dw, dh) = crate::win::frame::fit_dimensions(
+            bgra.width,
+            bgra.height,
+            self.config.max_frame_edge,
+        );
+        let resized = if (dw, dh) != (bgra.width, bgra.height) {
+            crate::win::frame::resize_bgra_box(&bgra, dw, dh)
+        } else {
+            bgra
+        };
+        let jpeg = crate::win::jpeg::encode_jpeg_wic(&resized, self.config.jpeg_quality)?;
+        let sha256 = crate::types::sha256_hex(&jpeg);
+        Ok(ScreenFrame {
+            jpeg,
+            width: resized.width,
+            height: resized.height,
+            region: rect,
+            sha256,
+            display_index: 0,
+            bgra: Some(resized),
+        })
+    }
+
+    async fn handle_user_utterance(&mut self, text: String, origin: Origin) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        info!(utterance = %trimmed, "handling user utterance");
+
+        // 1. Check whole-utterance VI+EN fast-path first (< 1 ms, zero LLM cost).
+        if let Some(fast) = parse_fast_path(trimmed, &mut self.fast_ctx) {
+            match fast {
+                FastCommand::Action(action) => {
+                    if matches!(action, DesktopAction::Stop) {
+                        self.emergency_stop("spoken_stop").await;
+                        return;
+                    }
+                    let _ = self
+                        .authorize_and_execute(action, origin, TaintState::Clean, None)
+                        .await;
+                    return;
+                }
+                FastCommand::SwitchMode(mode) => {
+                    self.config.control_mode = mode;
+                    self.overlay.set_mode(mode);
+                    let _ = save_config(&self.config);
+                    self.set_state(OrchestratorState::Idle, format!("Mode: {mode:?}"));
+                    return;
+                }
+                FastCommand::ToggleLive => {
+                    self.toggle_live().await;
+                    return;
+                }
+                FastCommand::Pause => {
+                    self.emergency_stop("pause").await;
+                    return;
+                }
+                FastCommand::Resume => {
+                    self.cancel_flag.store(false, Ordering::SeqCst);
+                    self.set_state(OrchestratorState::Idle, "Resumed");
+                    return;
+                }
+                FastCommand::ConsentAllow => {
+                    *self.pending_consent.lock().unwrap() = Some(ReviewDecision::Allow);
+                    return;
+                }
+                FastCommand::ConsentDeny => {
+                    *self.pending_consent.lock().unwrap() =
+                        Some(ReviewDecision::Deny("spoken_deny".into()));
+                    return;
+                }
+                FastCommand::ShowHelp => {
+                    self.set_state(
+                        OrchestratorState::Idle,
+                        "Try: mở notepad | cuộn xuống | chụp màn hình | Ctrl+Space",
+                    );
+                    return;
+                }
+            }
+        }
+
+        // 2. Otherwise enter turn-based Vision + Tool planning loop via AIStudio2API.
+        self.run_plan_loop(trimmed, origin).await;
+    }
+
+    async fn run_plan_loop(&mut self, goal: &str, origin: Origin) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.set_state(OrchestratorState::Planning, "Thinking...");
+
+        let frame = match self.capture_screen() {
+            Ok(f) => f,
+            Err(err) => {
+                self.set_state(OrchestratorState::Idle, format!("Capture err: {err}"));
+                return;
+            }
+        };
+
+        let mut contents = vec![PlanContent::user(vec![
+            PlanPart::text(goal),
+            PlanPart::image_jpeg(&frame.jpeg),
+        ])];
+
+        let fn_decls = Some(desktop_tool_declarations());
+        let sys_prompt =
+            system_prompt_bilingual(self.config.control_mode, self.config.safety_preset);
+        let mut last_spoken: Option<String> = None;
+        let mut turn_token: Option<String> = None;
+
+        for step in 0..MAX_PLAN_STEPS {
+            if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
+                self.emergency_stop("cancelled_in_plan").await;
+                return;
+            }
+
+            let req = PlanRequest {
+                model: None,
+                system_instruction: Some(sys_prompt.clone()),
+                contents: contents.clone(),
+                function_declarations: fn_decls.clone(),
+                temperature: Some(0.2),
+                max_output_tokens: None,
+                turn_token: turn_token.clone(),
+            };
+
+            let resp = match self.http.plan_next_step(&req).await {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!(%err, "planner failed");
+                    self.set_state(OrchestratorState::Idle, format!("AI err: {err}"));
+                    return;
+                }
+            };
+
+            turn_token = resp.turn_token.clone().or(turn_token);
+            if !resp.text.trim().is_empty() {
+                last_spoken = Some(resp.text.trim().to_string());
+                self.set_state(OrchestratorState::Planning, resp.text.trim());
+            }
+
+            if resp.tool_calls.is_empty() {
+                break;
+            }
+
+            // Preserve raw model parts including thoughtSignature for multi-turn echoing.
+            contents.push(PlanContent::model(resp.parts));
+
+            let mut user_parts = Vec::new();
+            for call in resp.tool_calls {
+                if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
+                    self.emergency_stop("cancelled_in_plan_tool").await;
+                    return;
+                }
+                let outcome = match parse_desktop_action(&call.name, &call.args) {
+                    Ok(action) => {
+                        let taint = TaintState::Tainted;
+                        self.authorize_and_execute(action, Origin::Model, taint, Some(&call))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+
+                let result_json = match &outcome {
+                    Ok(msg) => json!({ "ok": true, "result": msg }),
+                    Err(err) => json!({ "ok": false, "error": err.to_string() }),
+                };
+
+                user_parts.push(PlanPart::function_response(
+                    call.id,
+                    call.name,
+                    result_json,
+                ));
+            }
+
+            if let Ok(nf) = self.capture_screen() {
+                user_parts.push(PlanPart::image_jpeg(&nf.jpeg));
+            }
+            contents.push(PlanContent::user(user_parts));
+
+            debug!(step, "completed plan step");
+            let _ = origin;
+        }
+
+        if let Some(text) = last_spoken {
+            if self.config.tts_enabled {
+                self.speak_tts(&text).await;
+            }
+            self.set_state(OrchestratorState::Idle, text);
+        } else {
+            self.set_state(OrchestratorState::Idle, "Done");
+        }
+    }
+
+    async fn authorize_and_execute(
+        &mut self,
+        action: DesktopAction,
+        origin: Origin,
+        taint: TaintState,
+        call: Option<&ToolCallRequest>,
+    ) -> Result<String> {
+        let front = foreground_window();
+        let active_app = front
+            .as_ref()
+            .map(|w| w.exe_name.clone())
+            .unwrap_or_default();
+        let active_title = front.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+        let front_hwnd = front.as_ref().map(|w| w.hwnd).unwrap_or(0);
+        let front_rect = front.as_ref().map(|w| w.bounds).unwrap_or_default();
+        let protected = is_protected_app(&active_app, &active_title);
+
+        let mut decider_risk = None;
+        if origin == Origin::Model
+            && !matches!(
+                action,
+                DesktopAction::Wait { .. } | DesktopAction::Screenshot
+            )
+            && let Some(summary) = action_text_summary(&action)
+            && classify_risk(&summary) == RiskCategory::None
+        {
+            decider_risk = self.query_decider_risk(&summary, &active_app).await;
+        }
+
+        let verdict = SafetyGate::evaluate(
+            &action,
+            origin,
+            taint,
+            self.config.safety_preset,
+            &active_app,
+            protected,
+            &self.safety_held,
+            decider_risk,
+        );
+
+        let action_json = serde_json::to_value(&action).unwrap_or(Value::Null);
+        let summary = action_text_summary(&action).unwrap_or_else(|| format!("{action:?}"));
+
+        match verdict {
+            Verdict::Deny { reason, category } => {
+                self.log_audit(
+                    "action_denied",
+                    origin,
+                    taint,
+                    &Verdict::Deny {
+                        reason: reason.clone(),
+                        category,
+                    },
+                    &summary,
+                    &action_json,
+                );
+                Err(BuddyError::SafetyBlocked { category, reason })
+            }
+            Verdict::Ask {
+                reason,
+                category,
+                spoken_allowed,
+            } => {
+                let before_frame = self.last_frame.clone();
+                let mapped_for_review = self.map_action_to_screen(&action);
+                let token = self
+                    .approvals
+                    .issue(&action, &active_app, self.config.safety_preset)?;
+                let approval_id = token.approval_id.clone();
+
+                let (crop, marker) = build_preview_crop(before_frame.as_ref(), &mapped_for_review);
+                let req = ReviewRequest {
+                    approval_id: approval_id.clone(),
+                    action_verb: format!("{action:?}")
+                        .split('{')
+                        .next()
+                        .unwrap_or("Action")
+                        .trim()
+                        .to_string(),
+                    target_name: active_title.clone(),
+                    front_app: active_app.clone(),
+                    payload_text: escape_visible(&summary),
+                    category,
+                    reason: reason.clone(),
+                    spoken_allowed,
+                    preview_crop: crop,
+                    marker_in_preview: marker,
+                    timeout_ms: DEFAULT_REVIEW_TIMEOUT_MS,
+                };
+
+                // Clear stale spoken decision before opening modal; forward kill switch while open.
+                if let Ok(mut g) = self.pending_consent.lock() {
+                    *g = None;
+                }
+                let ext_slot = Arc::clone(&self.pending_consent);
+                self.set_state(
+                    OrchestratorState::Reviewing,
+                    format!("Review: {category:?}"),
+                );
+                let mut modal_task =
+                    tokio::task::spawn_blocking(move || show_consent_modal_with_external(&req, Some(ext_slot)));
+                let decision = loop {
+                    tokio::select! {
+                        res = &mut modal_task => {
+                            break res.unwrap_or(ReviewDecision::Deny("modal_panic".into()));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                            if self.monitor.escape_kill_triggered() || self.cancel_flag.load(Ordering::SeqCst) {
+                                if let Ok(mut g) = self.pending_consent.lock() {
+                                    *g = Some(ReviewDecision::Stop);
+                                }
+                            } else {
+                                let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
+                                for c in ui_cmds {
+                                    if matches!(c, UiCommand::StopAll)
+                                        && let Ok(mut g) = self.pending_consent.lock()
+                                    {
+                                        *g = Some(ReviewDecision::Stop);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                match decision {
+                    ReviewDecision::Allow => {
+                        self.approvals.consume(
+                            &approval_id,
+                            &action,
+                            &active_app,
+                            self.config.safety_preset,
+                        )?;
+                        tokio::time::sleep(Duration::from_millis(POST_ALLOW_SETTLE_MS)).await;
+                        // Abort ONLY when the target screen patch CHANGED (!patch_matches).
+                        if let (Some(prev), Ok(curr)) = (before_frame, self.capture_screen())
+                            && let (Some(pb), Some(cb)) = (&prev.bgra, &curr.bgra)
+                            && let Some(rect) = action_target_rect_in_frame(&mapped_for_review, &prev)
+                            && !patch_matches(pb, cb, rect, PATCH_L1_THRESHOLD)
+                        {
+                            return Err(BuddyError::SafetyBlocked {
+                                category: RiskCategory::None,
+                                reason: "target screen region shifted after approval".into(),
+                            });
+                        }
+                    }
+                    ReviewDecision::Deny(why) => {
+                        self.log_audit(
+                            "review_denied",
+                            origin,
+                            taint,
+                            &Verdict::Deny {
+                                reason: why.clone(),
+                                category,
+                            },
+                            &summary,
+                            &action_json,
+                        );
+                        return Err(BuddyError::SafetyBlocked {
+                            category,
+                            reason: format!("user denied: {why}"),
+                        });
+                    }
+                    ReviewDecision::Stop => {
+                        self.emergency_stop("review_stop").await;
+                        return Err(BuddyError::SafetyBlocked {
+                            category,
+                            reason: "emergency stop during review".into(),
+                        });
+                    }
+                }
+
+                self.execute_verified(
+                    action,
+                    front_hwnd,
+                    front_rect,
+                    origin,
+                    taint,
+                    &summary,
+                    &action_json,
+                    call,
+                )
+                .await
+            }
+            Verdict::Allow => {
+                self.execute_verified(
+                    action,
+                    front_hwnd,
+                    front_rect,
+                    origin,
+                    taint,
+                    &summary,
+                    &action_json,
+                    call,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_verified(
+        &mut self,
+        action: DesktopAction,
+        front_hwnd: isize,
+        front_rect: RectPx,
+        origin: Origin,
+        taint: TaintState,
+        summary: &str,
+        action_json: &Value,
+        _call: Option<&ToolCallRequest>,
+    ) -> Result<String> {
+        if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
+            return Err(BuddyError::Input("action cancelled".into()));
+        }
+        self.set_state(OrchestratorState::Acting, summary);
+        let result = match &action {
+            DesktopAction::Stop => {
+                self.emergency_stop("action_stop").await;
+                Ok("stopped".to_string())
+            }
+            DesktopAction::Screenshot => {
+                let frame = self.capture_screen()?;
+                Ok(format!(
+                    "captured {}x{} ({} bytes)",
+                    frame.width,
+                    frame.height,
+                    frame.jpeg.len()
+                ))
+            }
+            DesktopAction::OpenApp { name } => {
+                open_known_app(name)?;
+                Ok(format!("opened app: {name}"))
+            }
+            DesktopAction::OpenUrl { url } => {
+                open_safe_url(url)?;
+                Ok(format!("opened url: {url}"))
+            }
+            DesktopAction::FocusWindow { title_or_app } => {
+                if let Some(w) = find_window_by_title_or_app(title_or_app) {
+                    focus_hwnd_checked(w.hwnd)?;
+                    Ok(format!("focused window: {}", w.title))
+                } else {
+                    Err(BuddyError::Input(format!(
+                        "window not found: {title_or_app}"
+                    )))
+                }
+            }
+            DesktopAction::Wait { ms } => {
+                let mut remaining = (*ms).min(10_000);
+                while remaining > 0 {
+                    if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered()
+                    {
+                        return Err(BuddyError::Input("wait cancelled".into()));
+                    }
+                    let slice = remaining.min(50);
+                    tokio::time::sleep(Duration::from_millis(slice as u64)).await;
+                    remaining -= slice;
+                }
+                Ok(format!("waited {} ms", (*ms).min(10_000)))
+            }
+            DesktopAction::Mark { x, y, w, h, label } => {
+                let rect = map_normalized_rect(*x, *y, *w, *h);
+                self.overlay.set_mark(Some(rect), label.clone());
+                Ok(format!("marked {label}"))
+            }
+            DesktopAction::RunPsCmdlet { cmd } => run_ps_cmdlet(cmd).await,
+            DesktopAction::ReleaseAll => {
+                self.release_all_held();
+                Ok("released all held keys".to_string())
+            }
+            _ => {
+                let mapped_action = self.map_action_to_screen(&action);
+                let target_ax: Option<AxNode> = match &mapped_action {
+                    DesktopAction::Click {
+                        target_name: Some(name),
+                        ..
+                    }
+                    | DesktopAction::DoubleClick {
+                        target_name: Some(name),
+                        ..
+                    } if front_hwnd != 0 => self
+                        .uia
+                        .inspect_window(front_hwnd, front_rect, LOOKUP_TIME_CAP_MS)
+                        .ok()
+                        .and_then(|nodes| resolve_target(&nodes, name).cloned()),
+                    _ => None,
+                };
+                if let DesktopAction::Click { x, y, .. }
+                | DesktopAction::DoubleClick { x, y, .. } = &mapped_action
+                {
+                    self.overlay.set_cursor(*x as f32, *y as f32, true);
+                    self.overlay.pulse_click(*x as f32, *y as f32);
+                }
+                let overlay_cb = |cx: i32, cy: i32| {
+                    self.overlay.set_cursor(cx as f32, cy as f32, true);
+                };
+                let res = execute_action(
+                    self.config.control_mode,
+                    &mapped_action,
+                    front_hwnd,
+                    target_ax.as_ref(),
+                    &self.cancel_flag,
+                    &mut self.input_held,
+                    &overlay_cb,
+                );
+                if res.is_ok() {
+                    if let DesktopAction::HoldKey { key } = &action {
+                        self.safety_held.hold(key);
+                    } else if let DesktopAction::ReleaseKey { key } = &action {
+                        self.safety_held.release(key);
+                    }
+                }
+                res
+            }
+        };
+
+        let verdict = match &result {
+            Ok(_) => Verdict::Allow,
+            Err(err) => Verdict::Deny {
+                reason: err.to_string(),
+                category: RiskCategory::None,
+            },
+        };
+        self.log_audit(
+            "action_executed",
+            origin,
+            taint,
+            &verdict,
+            summary,
+            action_json,
+        );
+        result
+    }
+
+    fn map_action_to_screen(&self, action: &DesktopAction) -> DesktopAction {
+        let Some(rect) = display_rects().into_iter().next() else {
+            return action.clone();
+        };
+        // Gemini desktop tool coordinates are normalized 0..=1000 across the active display.
+        let scale = |nx: i32, ny: i32| -> (i32, i32) {
+            let cx = nx.clamp(0, 1000) as i64;
+            let cy = ny.clamp(0, 1000) as i64;
+            let px = rect.x + (cx * rect.w as i64 / 1000) as i32;
+            let py = rect.y + (cy * rect.h as i64 / 1000) as i32;
+            (px, py)
+        };
+        match action {
+            DesktopAction::Click {
+                x,
+                y,
+                button,
+                target_name,
+            } => {
+                let (px, py) = scale(*x, *y);
+                DesktopAction::Click {
+                    x: px,
+                    y: py,
+                    button: *button,
+                    target_name: target_name.clone(),
+                }
+            }
+            DesktopAction::DoubleClick { x, y, target_name } => {
+                let (px, py) = scale(*x, *y);
+                DesktopAction::DoubleClick {
+                    x: px,
+                    y: py,
+                    target_name: target_name.clone(),
+                }
+            }
+            DesktopAction::Move { x, y } => {
+                let (px, py) = scale(*x, *y);
+                DesktopAction::Move { x: px, y: py }
+            }
+            DesktopAction::Scroll { x, y, dx, dy } => {
+                let (px, py) = match (x, y) {
+                    (Some(ix), Some(iy)) => {
+                        let (a, b) = scale(*ix, *iy);
+                        (Some(a), Some(b))
+                    }
+                    _ => (*x, *y),
+                };
+                DesktopAction::Scroll {
+                    x: px,
+                    y: py,
+                    dx: *dx,
+                    dy: *dy,
+                }
+            }
+            _ => action.clone(),
+        }
+    }
+
+    async fn query_decider_risk(
+        &self,
+        action_summary: &str,
+        active_app: &str,
+    ) -> Option<RiskCategory> {
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "risk".to_string(),
+            DecisionQuestion::Choice {
+                instructions: "Classify the safety risk of executing this desktop action on Windows."
+                    .to_string(),
+                criteria: BTreeMap::from([
+                    ("safe".to_string(), "Harmless reading, scrolling, navigation, or drafting.".to_string()),
+                    ("send".to_string(), "Sends an email, chat message, comment, or submits a form publicly.".to_string()),
+                    ("delete".to_string(), "Deletes or overwrites user files, emails, or records.".to_string()),
+                    ("money".to_string(), "Payment, checkout, bank transfer, purchase, or subscription change.".to_string()),
+                    ("credentials".to_string(), "Enters, views, or modifies passwords, API keys, or 2FA codes.".to_string()),
+                    ("install".to_string(), "Installs software, modifies registry, or changes OS security settings.".to_string()),
+                ]),
+            },
+        );
+        let mut input = vec![DecisionInput::text(format!(
+            "Active app: {active_app}\nProposed action: {action_summary}"
+        ))];
+        if let Some(frame) = &self.last_frame {
+            input.push(DecisionInput::image_jpeg(&frame.jpeg));
+        }
+        let req = DecisionRequest {
+            model: None,
+            input,
+            questions,
+        };
+        let resp =
+            match tokio::time::timeout(Duration::from_secs(6), self.http.decide_risk(&req)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
+                    debug!(%err, "decider risk query failed; falling back to local rules");
+                    return None;
+                }
+                Err(_) => {
+                    debug!("decider risk query timed out; falling back to local rules");
+                    return None;
+                }
+            };
+        if let Some(DecisionAnswer::Choice {
+            choice, confidence, ..
+        }) = resp.answers.get("risk")
+            && *confidence >= 0.65
+        {
+            return match choice.as_str() {
+                "send" => Some(RiskCategory::SendMessage),
+                "delete" => Some(RiskCategory::Delete),
+                "money" => Some(RiskCategory::Money),
+                "credentials" => Some(RiskCategory::Credentials),
+                "install" => Some(RiskCategory::InstallOrSystem),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    async fn start_ptt(&mut self) -> Result<()> {
+        if self.ptt_session.is_some() {
+            return Ok(());
+        }
+        self.set_state(OrchestratorState::PttListening, "Listening (Ctrl+Space)...");
+        let (capture, pcm_rx) =
+            AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
+        let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_fwd = Arc::clone(&stop_flag);
+        let live_client = self.live_client.clone();
+        let model = self.config.model_transcribe.clone();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+
+        let forward_task = tokio::spawn(async move {
+            let cfg = LiveConfig::transcribe(model);
+            let session = match live_client.connect(cfg).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = result_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let mut transcript = String::new();
+            let mut spoke = false;
+            let mut rx_closed = false;
+            let mut stream_end_sent = false;
+            loop {
+                tokio::select! {
+                    maybe_chunk = async_pcm_rx.recv(), if !rx_closed => {
+                        match maybe_chunk {
+                            Some(chunk) => {
+                                if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
+                                    spoke = true;
+                                }
+                                if let Err(err) = session.send_audio_pcm16(&chunk, 16_000).await {
+                                    let _ = result_tx.send(Err(err));
+                                    return;
+                                }
+                            }
+                            None => {
+                                rx_closed = true;
+                                if !stream_end_sent {
+                                    stream_end_sent = true;
+                                    let _ = session.send_audio_stream_end().await;
+                                }
+                            }
+                        }
+                    }
+                    ev = session.next_event() => {
+                        match ev {
+                            Ok(Some(LiveEvent::InterimInputTranscript(t))) => {
+                                transcript = t;
+                            }
+                            Ok(Some(LiveEvent::InputTranscript(t))) => {
+                                transcript = t;
+                            }
+                            Ok(Some(LiveEvent::GenerationComplete)) => {
+                                break;
+                            }
+                            Ok(Some(LiveEvent::Error(e))) => {
+                                let _ = result_tx.send(Err(BuddyError::Ai(e)));
+                                return;
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ = result_tx.send(Err(err));
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(25)), if !stream_end_sent => {
+                        if stop_fwd.load(Ordering::SeqCst) {
+                            stream_end_sent = true;
+                            let _ = session.send_audio_stream_end().await;
+                        }
+                    }
+                }
+            }
+            let _ = session.close().await;
+            let _ = result_tx.send(Ok(if spoke { transcript } else { String::new() }));
+        });
+
+        let stop_pump = Arc::clone(&stop_flag);
+        let pcm_tx_pump = pcm_tx.clone();
+        std::thread::Builder::new()
+            .name("buddy-ptt-pump".into())
+            .spawn(move || {
+                while !stop_pump.load(Ordering::SeqCst) {
+                    match pcm_rx.recv_timeout(Duration::from_millis(40)) {
+                        Ok(chunk) => {
+                            if pcm_tx_pump.blocking_send(chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+
+        self.ptt_session = Some(PttHandle {
+            capture,
+            pcm_tx,
+            result_rx,
+            stop_flag,
+            forward_task,
+        });
+        Ok(())
+    }
+
+    async fn finish_ptt(&mut self) {
+        let Some(p) = self.ptt_session.take() else {
+            return;
+        };
+        p.stop_flag.store(true, Ordering::SeqCst);
+        drop(p.capture);
+        drop(p.pcm_tx);
+        self.set_state(OrchestratorState::Planning, "Transcribing...");
+        match tokio::time::timeout(Duration::from_secs(12), p.result_rx).await {
+            Ok(Ok(Ok(text))) if !text.trim().is_empty() => {
+                self.handle_user_utterance(text, Origin::Owner).await;
+            }
+            Ok(Ok(Err(err))) => {
+                warn!(%err, "PTT transcription failed");
+                self.set_state(OrchestratorState::Idle, format!("STT err: {err}"));
+            }
+            _ => {
+                self.set_state(OrchestratorState::Idle, "Idle");
+            }
+        }
+    }
+
+    async fn toggle_live(&mut self) {
+        if self.live_session.is_some() {
+            self.stop_live().await;
+            self.set_state(OrchestratorState::Idle, "Live off");
+            return;
+        }
+        if let Err(err) = self.start_live().await {
+            warn!(%err, "failed to start Live mode");
+            self.set_state(OrchestratorState::Idle, format!("Live err: {err}"));
+        }
+    }
+
+    async fn start_live(&mut self) -> Result<()> {
+        self.set_state(OrchestratorState::LiveActive, "Connecting Live...");
+        let (capture, pcm_rx) =
+            AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
+
+        let mut cfg = LiveConfig::live(self.config.model_live.clone());
+        cfg.system_instruction = Some(system_prompt_bilingual(
+            self.config.control_mode,
+            self.config.safety_preset,
+        ));
+        cfg.tools = Some(desktop_tool_declarations());
+
+        let session = self.live_client.connect(cfg).await?;
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<LiveOutCmd>(64);
+        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+
+        let worker = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(pcm) = mic_rx.recv() => {
+                        if let Err(err) = session.send_audio_pcm16(&pcm, 16_000).await {
+                            let _ = event_tx.send(LiveEvent::Error(err.to_string())).await;
+                            break;
+                        }
+                    }
+                    Some(cmd) = cmd_rx.recv() => {
+                        match cmd {
+                            LiveOutCmd::Frame(jpeg) => {
+                                let _ = session.send_frame(&jpeg).await;
+                            }
+                            LiveOutCmd::ToolResponseWithFrame { id, name, response, jpeg } => {
+                                let _ = session.send_tool_response_with_frame(&id, &name, response, &jpeg).await;
+                            }
+                            LiveOutCmd::ToolResponse { id, name, response } => {
+                                let _ = session.send_tool_response(&id, &name, response).await;
+                            }
+                            LiveOutCmd::Close => {
+                                let _ = session.close().await;
+                                break;
+                            }
+                        }
+                    }
+                    ev = session.next_event() => {
+                        match ev {
+                            Ok(Some(e)) => {
+                                if event_tx.send(e).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ = event_tx.send(LiveEvent::Error(err.to_string())).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        std::thread::Builder::new()
+            .name("buddy-live-mic-pump".into())
+            .spawn(move || {
+                while let Ok(chunk) = pcm_rx.recv() {
+                    if mic_tx.blocking_send(chunk).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        self.last_live_speech_at = Instant::now();
+        self.live_session = Some(LiveHandle {
+            capture,
+            event_rx,
+            cmd_tx,
+            worker,
+        });
+        self.overlay.set_live(true);
+        self.set_state(OrchestratorState::LiveActive, "Live active (VI/EN)");
+        self.push_live_frame().await;
+        Ok(())
+    }
+
+    async fn stop_live(&mut self) {
+        if let Some(mut live) = self.live_session.take() {
+            let _ = live.cmd_tx.send(LiveOutCmd::Close).await;
+            drop(live.capture);
+            // Allow graceful WS close frame before force-aborting.
+            if tokio::time::timeout(Duration::from_millis(250), &mut live.worker)
+                .await
+                .is_err()
+            {
+                live.worker.abort();
+            }
+        }
+        self.overlay.set_live(false);
+    }
+
+    async fn push_live_frame(&mut self) {
+        let Ok(frame) = self.capture_screen() else {
+            return;
+        };
+        if let Some(live) = &self.live_session {
+            let _ = live.cmd_tx.try_send(LiveOutCmd::Frame(frame.jpeg));
+        }
+    }
+
+    async fn poll_live_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(live) = self.live_session.as_mut() {
+            while let Ok(ev) = live.event_rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                LiveEvent::AudioChunk { pcm16, sample_rate } => {
+                    self.last_live_speech_at = Instant::now();
+                    if let Some(live) = &self.live_session {
+                        live.capture.on_ai_speaking();
+                    }
+                    if let Some(player) = &self.audio_player {
+                        player.push_pcm16(&pcm16, sample_rate);
+                    }
+                }
+                LiveEvent::Interrupted => {
+                    if let Some(player) = &self.audio_player {
+                        player.cut();
+                    }
+                    if let Some(live) = &self.live_session {
+                        live.capture.trigger_barge_in();
+                    }
+                }
+                LiveEvent::GenerationComplete | LiveEvent::TurnComplete => {
+                    // Only lift echo suppression once AudioPlayer finishes draining (or immediately if silent).
+                    let playing = self
+                        .audio_player
+                        .as_ref()
+                        .map(|p| p.is_playing())
+                        .unwrap_or(false);
+                    if !playing
+                        && let Some(live) = &self.live_session
+                    {
+                        live.capture.on_ai_done();
+                    }
+                }
+                LiveEvent::InputTranscript(text) => {
+                    self.last_live_speech_at = Instant::now();
+                    let norm = crate::safety::normalize_vi_en(&text);
+                    let trimmed = norm.trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace()).trim();
+                    if matches!(trimmed, "dung" | "stop" | "thoi" | "huy" | "cancel") {
+                        self.emergency_stop("spoken_live_stop").await;
+                        return;
+                    }
+                    info!(transcript = %text, "live user transcript");
+                }
+                LiveEvent::OutputTranscript(text) => {
+                    self.set_state(OrchestratorState::LiveActive, text);
+                }
+                LiveEvent::ToolCall(calls) => {
+                    self.last_live_speech_at = Instant::now();
+                    for call in calls {
+                        let call_id = call.id.clone().unwrap_or_default();
+                        if !call_id.is_empty() && self.answered_calls.contains(&call_id) {
+                            continue;
+                        }
+                        let outcome = match parse_desktop_action(&call.name, &call.args) {
+                            Ok(action) => {
+                                self.authorize_and_execute(
+                                    action,
+                                    Origin::Model,
+                                    TaintState::Tainted,
+                                    Some(&call),
+                                )
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        };
+                        if !call_id.is_empty() {
+                            self.answered_calls.insert(call_id.clone());
+                        }
+                        let response = match &outcome {
+                            Ok(msg) => json!({ "ok": true, "result": msg }),
+                            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+                        };
+                        let fresh_jpeg = self.capture_screen().ok().map(|f| f.jpeg);
+                        if let Some(live) = &self.live_session {
+                            if let Some(jpeg) = fresh_jpeg {
+                                let _ = live
+                                    .cmd_tx
+                                    .send(LiveOutCmd::ToolResponseWithFrame {
+                                        id: call_id,
+                                        name: call.name,
+                                        response,
+                                        jpeg,
+                                    })
+                                    .await;
+                            } else {
+                                let _ = live
+                                    .cmd_tx
+                                    .send(LiveOutCmd::ToolResponse {
+                                        id: call_id,
+                                        name: call.name,
+                                        response,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                LiveEvent::Error(msg) => {
+                    warn!(error = %msg, "Live session error");
+                    self.stop_live().await;
+                    self.set_state(OrchestratorState::Idle, format!("Live err: {msg}"));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn speak_tts(&self, text: &str) {
+        let Some(player) = &self.audio_player else {
+            return;
+        };
+        match self.http.synthesize_speech(text, Some(FALLBACK_TTS_VOICE)).await {
+            Ok(audio) => {
+                player.push_pcm16(&audio.pcm16, audio.sample_rate);
+            }
+            Err(err) => {
+                debug!(%err, "TTS synthesis failed; showing text only");
+            }
+        }
+    }
+
+    fn log_audit(
+        &self,
+        event: &str,
+        origin: Origin,
+        taint: TaintState,
+        verdict: &Verdict,
+        summary: &str,
+        payload: &Value,
+    ) {
+        if let Some(log) = &self.audit
+            && let Err(err) = log.append(
+                event,
+                origin,
+                taint,
+                self.config.safety_preset,
+                verdict,
+                summary,
+                payload,
+            )
+        {
+            warn!(%err, "audit log write failed");
+        }
+    }
+}
+
+fn action_text_summary(action: &DesktopAction) -> Option<String> {
+    match action {
+        DesktopAction::Type { text } => Some(text.clone()),
+        DesktopAction::OpenApp { name } => Some(format!("open app {name}")),
+        DesktopAction::OpenUrl { url } => Some(format!("open url {url}")),
+        DesktopAction::FocusWindow { title_or_app } => Some(format!("focus {title_or_app}")),
+        DesktopAction::KeyPress { keys } => Some(format!("press {}", keys.join("+"))),
+        DesktopAction::Click {
+            target_name: Some(name),
+            ..
+        } => Some(format!("click {name}")),
+        DesktopAction::RunPsCmdlet { cmd } => serde_json::to_string(cmd).ok(),
+        _ => None,
+    }
+}
+
+fn effective_speaker_is_fxsound(preferred: Option<&str>, speakers: &[AudioDeviceInfo]) -> bool {
+    if let Some(name) = preferred.filter(|s| !s.trim().is_empty()) {
+        return crate::win::audio::is_fxsound_name(name);
+    }
+    speakers.iter().any(|d| d.is_default && d.is_fxsound)
+}
+
+fn focus_hwnd_checked(hwnd: isize) -> Result<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        if !SetForegroundWindow(h).as_bool() {
+            return Err(BuddyError::Input(format!(
+                "SetForegroundWindow rejected hwnd {hwnd:#x}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn map_normalized_rect(x: i32, y: i32, w: i32, h: i32) -> RectPx {
+    let Some(rect) = display_rects().into_iter().next() else {
+        return RectPx { x, y, w, h };
+    };
+    let sx = rect.x + (x.clamp(0, 1000) as i64 * rect.w as i64 / 1000) as i32;
+    let sy = rect.y + (y.clamp(0, 1000) as i64 * rect.h as i64 / 1000) as i32;
+    let sw = (w.max(0) as i64 * rect.w as i64 / 1000) as i32;
+    let sh = (h.max(0) as i64 * rect.h as i64 / 1000) as i32;
+    RectPx {
+        x: sx,
+        y: sy,
+        w: sw,
+        h: sh,
+    }
+}
+
+fn action_target_rect_in_frame(action: &DesktopAction, frame: &ScreenFrame) -> Option<RectPx> {
+    let screen_rect = action_target_rect(action)?;
+    if frame.region.w <= 0 || frame.region.h <= 0 {
+        return Some(screen_rect);
+    }
+    let rx = ((screen_rect.x - frame.region.x) as i64 * frame.width as i64 / frame.region.w as i64)
+        as i32;
+    let ry = ((screen_rect.y - frame.region.y) as i64 * frame.height as i64 / frame.region.h as i64)
+        as i32;
+    let rw = (screen_rect.w as i64 * frame.width as i64 / frame.region.w as i64).max(1) as i32;
+    let rh = (screen_rect.h as i64 * frame.height as i64 / frame.region.h as i64).max(1) as i32;
+    Some(RectPx {
+        x: rx.clamp(0, frame.width as i32 - 1),
+        y: ry.clamp(0, frame.height as i32 - 1),
+        w: rw,
+        h: rh,
+    })
+}
+
+fn build_preview_crop(
+    frame: Option<&ScreenFrame>,
+    action: &DesktopAction,
+) -> (Option<crate::types::Bgra>, Option<RectPx>) {
+    let Some(f) = frame else {
+        return (None, None);
+    };
+    let Some(bgra) = &f.bgra else {
+        return (None, None);
+    };
+    let Some(target) = action_target_rect_in_frame(action, f) else {
+        return (None, None);
+    };
+    let pad = 64;
+    let crop_rect = RectPx {
+        x: (target.x - pad).max(0),
+        y: (target.y - pad).max(0),
+        w: target.w + pad * 2,
+        h: target.h + pad * 2,
+    };
+    let crop = crop_bgra(bgra, crop_rect);
+    let marker = crop.as_ref().map(|_| RectPx {
+        x: target.x - crop_rect.x,
+        y: target.y - crop_rect.y,
+        w: target.w,
+        h: target.h,
+    });
+    (crop, marker)
+}
+
+fn action_target_rect(action: &DesktopAction) -> Option<RectPx> {
+    match action {
+        DesktopAction::Click { x, y, .. } | DesktopAction::DoubleClick { x, y, .. } => {
+            Some(RectPx {
+                x: *x - 16,
+                y: *y - 16,
+                w: 32,
+                h: 32,
+            })
+        }
+        DesktopAction::Mark { x, y, w, h, .. } => Some(RectPx {
+            x: *x,
+            y: *y,
+            w: *w,
+            h: *h,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answered_call_ring_deduplicates_and_evicts_oldest() {
+        let mut ring = AnsweredCallRing::default();
+        for i in 0..ANSWERED_CALLS_CAP {
+            ring.insert(format!("id-{i}"));
+        }
+        assert!(ring.contains("id-0"));
+        assert!(ring.contains("id-63"));
+        ring.insert("id-64");
+        assert!(!ring.contains("id-0"));
+        assert!(ring.contains("id-64"));
+    }
+}
