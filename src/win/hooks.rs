@@ -248,22 +248,12 @@ impl HotkeyTracker {
     }
 }
 
+#[derive(Default)]
 struct HookState {
     events: Vec<HookEvent>,
     hotkeys: Vec<HotkeyEvent>,
     kill_switch: KillSwitch,
     tracker: HotkeyTracker,
-}
-
-impl Default for HookState {
-    fn default() -> Self {
-        Self {
-            events: Vec::new(),
-            hotkeys: Vec::new(),
-            kill_switch: KillSwitch::default(),
-            tracker: HotkeyTracker::default(),
-        }
-    }
 }
 
 static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();

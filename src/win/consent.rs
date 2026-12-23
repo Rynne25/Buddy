@@ -8,22 +8,28 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS,
-    DeleteObject, EndPaint, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
-    SRCCOPY, SetBkColor, SetTextColor, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateFontW, CreatePen, CreateSolidBrush,
+    DIB_RGB_COLORS, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, HBRUSH, HDC, HFONT,
+    HGDIOBJ, HPEN, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetMessageW, GetScrollInfo, KillTimer,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SB_VERT, SCROLLINFO, SIF_ALL,
-    SPI_GETWORKAREA, SW_SHOW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN,
-    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetForegroundWindow,
+    GetMessageW, GetScrollInfo, IsWindow, KillTimer, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassExW, SB_VERT, SCROLLINFO, SIF_ALL, SPI_GETWORKAREA, SW_SHOW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN,
+    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -34,7 +40,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 24_000;
 pub const SCROLL_CHAR_THRESHOLD: usize = 280;
 pub const SCROLL_LINE_THRESHOLD: usize = 8;
 
-const MODAL_WIDTH_DIP: f32 = 352.0;
+const MODAL_WIDTH_DIP: f32 = 376.0;
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 50;
 
@@ -43,14 +49,90 @@ const ID_DENY: usize = 1002;
 const ID_STOP: usize = 1003;
 const ID_PAYLOAD: usize = 1004;
 const ID_COUNTDOWN: usize = 1005;
-const ID_SCROLL_HINT: usize = 1006;
+const ID_HINT: usize = 1006;
 
-// Deep-navy palette aligned with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
-const BG_COLOR: u32 = 0x003A_1C10; // #101c3a
-const PANEL_COLOR: u32 = 0x002C_1004; // #04102c
-const BORDER_COLOR: u32 = 0x005F_3622; // #22365f
-const TEXT_LIGHT: u32 = 0x00FF_FFFF; // #ffffff
-const ACCENT_AMBER: u32 = 0x0061_C8FF; // #ffc861
+// Deep-navy palette aligned 1:1 with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
+const BG_COLOR: u32 = 0x003A_1C10; // #101c3a surface-bottom
+const SURFACE_TOP_COLOR: u32 = 0x005F_3622; // #22365f surface-top / secondary pill
+const PANEL_COLOR: u32 = 0x002C_1004; // #04102c well
+const BORDER_COLOR: u32 = 0x006A_432B; // #2b436a subtle card line
+const SKY_COLOR: u32 = 0x00FF_8B26; // #268bff sky accent
+const TEXT_LIGHT: u32 = 0x00FF_FFFF; // #ffffff primary
+const TEXT_SOFT: u32 = 0x00FA_E3D3; // #d3e3fa secondary
+const TEXT_MUTED: u32 = 0x009F_8C7B; // muted caption/disabled ink
+const ACCENT_AMBER: u32 = 0x0061_C8FF; // #ffc861 warn
+const STOP_BG: u32 = 0x0031_254A; // muted stop fill
+const STOP_FG: u32 = 0x0085_8DFF; // #ff8d85 stop
+
+#[derive(Clone, Copy)]
+struct CtrlRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Opensky-style natural language question copy derived strictly from OS-verified fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCopy {
+    pub title: String,
+    pub subtitle: String,
+    pub yes_label: String,
+    pub no_label: String,
+    pub hint: String,
+}
+
+/// Formats natural Opensky-style approval text from OS facts without inventing unverified claims.
+pub fn format_review_copy(req: &ReviewRequest) -> ReviewCopy {
+    let verb = crate::safety::escape_visible(&req.action_verb);
+    let app = crate::safety::escape_visible(&req.front_app);
+    let target = crate::safety::escape_visible(&req.target_name);
+    let reason = crate::safety::escape_visible(&req.reason);
+
+    let (title, no_label) = match req.category {
+        RiskCategory::Money => ("Approve this payment or purchase?", "Keep it"),
+        RiskCategory::Delete => ("Delete this item or content?", "Keep it"),
+        RiskCategory::SendMessage => ("Send or publish this?", "Don't send"),
+        RiskCategory::InstallOrSystem => ("Run or apply this system change?", "Don't run"),
+        RiskCategory::Credentials => ("Allow credential or login step?", "Cancel"),
+        RiskCategory::CloseWindow => ("Close this window or tab?", "Keep open"),
+        RiskCategory::ShellDestructive => ("Blocked shell action", "Cancel"),
+        RiskCategory::ExternalTainted => ("Allow action from external content?", "Deny"),
+        RiskCategory::ProtectedApp => ("Protected app action blocked", "Cancel"),
+        RiskCategory::HardDeny => ("Blocked unsafe action", "Cancel"),
+        RiskCategory::None => ("Confirm this action?", "Cancel"),
+    };
+
+    let target_part = if target.is_empty() || target == app {
+        String::new()
+    } else {
+        format!(" · {target}")
+    };
+    let app_part = if app.is_empty() {
+        verb.clone()
+    } else {
+        format!("{verb} in {app}")
+    };
+    let subtitle = if reason.is_empty() {
+        format!("{app_part}{target_part}")
+    } else {
+        format!("{app_part}{target_part} — {reason}")
+    };
+
+    let hint = if req.spoken_allowed {
+        format!("Say \"Allow\" or \"{no_label}\" · Enter allows · Esc stops")
+    } else {
+        "Click Allow or press Enter · Voice can't approve this · Esc stops".to_string()
+    };
+
+    ReviewCopy {
+        title: title.to_string(),
+        subtitle,
+        yes_label: "Allow".to_string(),
+        no_label: no_label.to_string(),
+        hint,
+    }
+}
 
 /// Returns whether the escaped payload requires scroll-to-end acknowledgement before Allow.
 pub fn payload_requires_scroll(escaped_text: &str, overflows_viewport: bool) -> bool {
@@ -127,13 +209,6 @@ pub fn show_consent_modal_with_external(
     let px = |dip: f32| -> i32 { (dip * scale).round() as i32 };
 
     let win_w = px(MODAL_WIDTH_DIP);
-    let preview_h = if req.preview_crop.is_some() {
-        px(136.0)
-    } else {
-        0
-    };
-    let payload_h = px(110.0);
-    let win_h = px(262.0) + preview_h + payload_h;
 
     let mut work = RECT::default();
     let _ = unsafe {
@@ -145,9 +220,7 @@ pub fn show_consent_modal_with_external(
         )
     };
     let work_w = (work.right - work.left).max(win_w);
-    let work_h = (work.bottom - work.top).max(win_h);
     let pos_x = work.left + (work_w - win_w) / 2;
-    let pos_y = (work.top + px(68.0)).min(work.top + work_h - win_h).max(work.top);
 
     let preview_buf = req
         .preview_crop
@@ -182,22 +255,65 @@ pub fn show_consent_modal_with_external(
             Duration::from_millis(timeout_ms),
         ),
         decision: None,
+        prev_fg: unsafe { GetForegroundWindow() },
         allow_hwnd: HWND::default(),
+        deny_hwnd: HWND::default(),
+        stop_hwnd: HWND::default(),
         payload_hwnd: HWND::default(),
         countdown_hwnd: HWND::default(),
+        subtitle_hwnd: HWND::default(),
+        waiting_hwnd: HWND::default(),
         scroll_hint_hwnd: HWND::default(),
+        default_hint: String::new(),
+        no_label: String::new(),
         bg_brush,
         panel_brush,
         preview: preview_buf,
-        preview_rect: RECT {
-            left: px(16.0),
-            top: px(152.0),
-            right: win_w - px(16.0),
-            bottom: px(152.0) + (preview_h - px(10.0)).max(0),
-        },
+        preview_rect: RECT::default(),
+        payload_well_rect: RECT::default(),
+        header_y: px(44.0),
+        scale,
         last_allow_enabled: false,
         last_secs: u64::MAX,
     });
+
+    let copy = format_review_copy(req);
+    state.default_hint = copy.hint.clone();
+    state.no_label = copy.no_label.clone();
+
+    let pad = px(16.0);
+    let inner_w = win_w - pad * 2;
+    let preview_top = px(116.0);
+    let preview_box_h = if req.preview_crop.is_some() {
+        px(114.0)
+    } else {
+        0
+    };
+    state.preview_rect = RECT {
+        left: pad,
+        top: preview_top,
+        right: win_w - pad,
+        bottom: preview_top + preview_box_h,
+    };
+    let payload_y = if preview_box_h > 0 {
+        preview_top + preview_box_h + px(12.0)
+    } else {
+        px(118.0)
+    };
+    let payload_h = px(102.0);
+    state.payload_well_rect = RECT {
+        left: pad - px(4.0),
+        top: payload_y - px(4.0),
+        right: win_w - pad + px(4.0),
+        bottom: payload_y + payload_h + px(4.0),
+    };
+    let btn_y = payload_y + payload_h + px(14.0);
+    let btn_h = px(34.0);
+    let hint_y = btn_y + btn_h + px(8.0);
+    let final_win_h = hint_y + px(26.0);
+    let pos_y = (work.top + px(68.0))
+        .min(work.top + (work.bottom - work.top).max(final_win_h) - final_win_h)
+        .max(work.top);
 
     let hwnd = match unsafe {
         CreateWindowExW(
@@ -208,7 +324,7 @@ pub fn show_consent_modal_with_external(
             pos_x,
             pos_y,
             win_w,
-            win_h,
+            final_win_h,
             None,
             None,
             Some(hinstance.into()),
@@ -252,59 +368,62 @@ pub fn show_consent_modal_with_external(
         )
     };
 
-    let pad = px(16.0);
-    let inner_w = win_w - pad * 2;
-    let badge = format!("{}  |  {}", category_label(req.category), req.front_app);
-    add_static(hwnd, &badge, pad, px(14.0), inner_w - px(52.0), px(22.0), bold_font, 0);
-    state.countdown_hwnd = add_static(
+    // Opensky header: Buddy badge (painted) + "Waiting for you" + countdown + Stop icon.
+    state.waiting_hwnd = add_static(
         hwnd,
-        &format!("{}s", timeout_ms.div_ceil(1000)),
-        win_w - pad - px(44.0),
-        px(14.0),
-        px(44.0),
-        px(22.0),
-        bold_font,
-        ID_COUNTDOWN,
-    );
-
-    add_static(
-        hwnd,
-        &format!("Action: {}", req.action_verb),
-        pad,
-        px(42.0),
-        inner_w,
+        "Waiting for you",
+        px(48.0),
+        px(13.0),
+        inner_w - px(120.0),
         px(20.0),
         ui_font,
         0,
     );
-    add_static(
+    state.countdown_hwnd = add_static(
         hwnd,
-        &format!("Target: {}", req.target_name),
-        pad,
-        px(66.0),
-        inner_w,
-        px(22.0),
-        ui_font,
-        0,
+        &format!("{}s", timeout_ms.div_ceil(1000)),
+        win_w - px(88.0),
+        px(13.0),
+        px(38.0),
+        px(20.0),
+        bold_font,
+        ID_COUNTDOWN,
     );
-    add_static(
+    state.stop_hwnd = add_button(
         hwnd,
-        &format!("Reason: {}", req.reason),
-        pad,
-        px(92.0),
-        inner_w,
-        px(36.0),
+        "Stop",
+        CtrlRect {
+            x: win_w - px(42.0),
+            y: px(8.0),
+            w: px(28.0),
+            h: px(28.0),
+        },
         ui_font,
-        0,
+        ID_STOP,
     );
-    let voice_note = if req.spoken_allowed {
-        "Exact payload (voice allowed after scroll)"
-    } else {
-        "Exact payload (manual click required)"
-    };
-    add_static(hwnd, voice_note, pad, px(132.0), inner_w, px(18.0), ui_font, 0);
 
-    let payload_y = px(154.0) + preview_h;
+    let title_font = make_font("Segoe UI", px(16.5), true);
+    add_static(
+        hwnd,
+        &copy.title,
+        pad,
+        px(54.0),
+        inner_w,
+        px(24.0),
+        title_font,
+        0,
+    );
+    state.subtitle_hwnd = add_static(
+        hwnd,
+        &copy.subtitle,
+        pad,
+        px(80.0),
+        inner_w,
+        px(32.0),
+        ui_font,
+        0,
+    );
+
     state.payload_hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -313,6 +432,7 @@ pub fn show_consent_modal_with_external(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_VSCROLL
+                | WS_TABSTOP
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                     (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
                 ),
@@ -329,51 +449,53 @@ pub fn show_consent_modal_with_external(
     };
     set_font(state.payload_hwnd, mono_font);
 
-    let hint_text = if state.gate.requires_scroll {
-        "Scroll to the end first"
+    let gap = px(10.0);
+    let half_w = (inner_w - gap) / 2;
+    state.deny_hwnd = add_button(
+        hwnd,
+        &copy.no_label,
+        CtrlRect {
+            x: pad,
+            y: btn_y,
+            w: half_w,
+            h: btn_h,
+        },
+        bold_font,
+        ID_DENY,
+    );
+    state.allow_hwnd = add_button(
+        hwnd,
+        &copy.yes_label,
+        CtrlRect {
+            x: pad + half_w + gap,
+            y: btn_y,
+            w: inner_w - half_w - gap,
+            h: btn_h,
+        },
+        bold_font,
+        ID_ALLOW,
+    );
+    let _ = unsafe { EnableWindow(state.allow_hwnd, false) };
+
+    let initial_hint = if state.gate.requires_scroll {
+        "Scroll payload to the bottom first"
     } else {
-        ""
+        copy.hint.as_str()
     };
     state.scroll_hint_hwnd = add_static(
         hwnd,
-        hint_text,
+        initial_hint,
         pad,
-        payload_y + payload_h + px(6.0),
+        hint_y,
         inner_w,
         px(18.0),
         ui_font,
-        ID_SCROLL_HINT,
-    );
-
-    let btn_y = win_h - px(48.0);
-    let btn_h = px(32.0);
-    let gap = px(8.0);
-    let btn_w = (inner_w - gap * 2) / 3;
-    state.allow_hwnd = add_button(hwnd, "Allow", pad, btn_y, btn_w, btn_h, bold_font, ID_ALLOW);
-    let _ = unsafe { EnableWindow(state.allow_hwnd, false) };
-    add_button(
-        hwnd,
-        "Deny",
-        pad + btn_w + gap,
-        btn_y,
-        btn_w,
-        btn_h,
-        ui_font,
-        ID_DENY,
-    );
-    add_button(
-        hwnd,
-        "Stop",
-        pad + (btn_w + gap) * 2,
-        btn_y,
-        inner_w - (btn_w + gap) * 2,
-        btn_h,
-        ui_font,
-        ID_STOP,
+        ID_HINT,
     );
 
     let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
+    let _ = unsafe { SetFocus(Some(state.payload_hwnd)) };
     // Start the 400 ms click guard and 24 s deadline only after the modal is shown.
     let now = Instant::now();
     state.gate.shown_at = now;
@@ -389,12 +511,14 @@ pub fn show_consent_modal_with_external(
                 ReviewDecision::Allow if req.spoken_allowed => {
                     if state.gate.try_allow(Instant::now()) {
                         state.decision = Some(ReviewDecision::Allow);
+                        restore_prev_foreground(hwnd, state.prev_fg);
                         let _ = unsafe { DestroyWindow(hwnd) };
                         break;
                     }
                 }
                 ReviewDecision::Deny(why) => {
                     state.decision = Some(ReviewDecision::Deny(why));
+                    restore_prev_foreground(hwnd, state.prev_fg);
                     let _ = unsafe { DestroyWindow(hwnd) };
                     break;
                 }
@@ -420,6 +544,7 @@ pub fn show_consent_modal_with_external(
             if vk == VK_RETURN.0 && msg.message == WM_KEYDOWN {
                 if state.gate.try_allow(Instant::now()) {
                     state.decision = Some(ReviewDecision::Allow);
+                    restore_prev_foreground(hwnd, state.prev_fg);
                     let _ = unsafe { DestroyWindow(hwnd) };
                     break;
                 }
@@ -441,20 +566,31 @@ pub fn show_consent_modal_with_external(
         .take()
         .unwrap_or_else(|| ReviewDecision::Deny("timeout".into()));
     cleanup_gdi(&state, ui_font, bold_font, mono_font);
+    let _ = unsafe { DeleteObject(HGDIOBJ(title_font.0)) };
     decision
 }
 
 struct ModalState {
     gate: ConsentGate,
     decision: Option<ReviewDecision>,
+    prev_fg: HWND,
     allow_hwnd: HWND,
+    deny_hwnd: HWND,
+    stop_hwnd: HWND,
     payload_hwnd: HWND,
     countdown_hwnd: HWND,
+    subtitle_hwnd: HWND,
+    waiting_hwnd: HWND,
     scroll_hint_hwnd: HWND,
+    default_hint: String,
+    no_label: String,
     bg_brush: HBRUSH,
     panel_brush: HBRUSH,
     preview: Option<Bgra>,
     preview_rect: RECT,
+    payload_well_rect: RECT,
+    header_y: i32,
+    scale: f32,
     last_allow_enabled: bool,
     last_secs: u64,
 }
@@ -497,12 +633,14 @@ unsafe extern "system" fn modal_wndproc(
                 ID_ALLOW => {
                     if state.gate.try_allow(Instant::now()) {
                         state.decision = Some(ReviewDecision::Allow);
+                        restore_prev_foreground(hwnd, state.prev_fg);
                         let _ = unsafe { DestroyWindow(hwnd) };
                     }
                     LRESULT(0)
                 }
                 ID_DENY => {
                     state.decision = Some(ReviewDecision::Deny("user_denied".into()));
+                    restore_prev_foreground(hwnd, state.prev_fg);
                     let _ = unsafe { DestroyWindow(hwnd) };
                     LRESULT(0)
                 }
@@ -518,6 +656,7 @@ unsafe extern "system" fn modal_wndproc(
             let now = Instant::now();
             if state.gate.is_expired(now) {
                 state.decision = Some(ReviewDecision::Deny("timeout".into()));
+                restore_prev_foreground(hwnd, state.prev_fg);
                 let _ = unsafe { DestroyWindow(hwnd) };
                 return LRESULT(0);
             }
@@ -526,6 +665,9 @@ unsafe extern "system" fn modal_wndproc(
             if allow_now != state.last_allow_enabled {
                 state.last_allow_enabled = allow_now;
                 let _ = unsafe { EnableWindow(state.allow_hwnd, allow_now) };
+                let _ = unsafe {
+                    windows::Win32::Graphics::Gdi::InvalidateRect(Some(state.allow_hwnd), None, false)
+                };
             }
             let secs = state.gate.remaining_ms(now).div_ceil(1000);
             if secs != state.last_secs {
@@ -539,8 +681,15 @@ unsafe extern "system" fn modal_wndproc(
             let hdc = HDC(wparam.0 as *mut _);
             let ctrl = HWND(lparam.0 as *mut _);
             unsafe {
-                let color = if ctrl == state.scroll_hint_hwnd || ctrl == state.countdown_hwnd {
+                let color = if ctrl == state.countdown_hwnd
+                    || (ctrl == state.scroll_hint_hwnd && state.gate.requires_scroll && !state.gate.scroll_complete)
+                {
                     ACCENT_AMBER
+                } else if ctrl == state.subtitle_hwnd
+                    || ctrl == state.waiting_hwnd
+                    || ctrl == state.scroll_hint_hwnd
+                {
+                    TEXT_SOFT
                 } else {
                     TEXT_LIGHT
                 };
@@ -557,14 +706,32 @@ unsafe extern "system" fn modal_wndproc(
             }
             LRESULT(state.panel_brush.0 as isize)
         }
+        WM_DRAWITEM => {
+            let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            paint_owner_button(dis, state);
+            LRESULT(1)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut client = RECT::default();
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client)
+            };
             unsafe {
                 let _ = FillRect(hdc, &ps.rcPaint, state.bg_brush);
             }
+            draw_opensky_header_badge(hdc, state.scale, client.right, state.header_y);
+            draw_well_frame(hdc, state.payload_well_rect, state.scale);
             if let Some(img) = &state.preview {
-                paint_bgra_preview(hdc, img, state.preview_rect);
+                draw_well_frame(hdc, state.preview_rect, state.scale);
+                let inset = RECT {
+                    left: state.preview_rect.left + 2,
+                    top: state.preview_rect.top + 2,
+                    right: state.preview_rect.right - 2,
+                    bottom: state.preview_rect.bottom - 2,
+                };
+                paint_bgra_preview(hdc, img, inset);
             }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
@@ -573,6 +740,7 @@ unsafe extern "system" fn modal_wndproc(
         }
         WM_CLOSE => {
             state.decision = Some(ReviewDecision::Deny("closed".into()));
+            restore_prev_foreground(hwnd, state.prev_fg);
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
@@ -601,7 +769,148 @@ fn sync_scroll_state(state: &mut ModalState) {
         || (si.nPage > 0 && si.nPos.saturating_add(si.nPage as i32) >= si.nMax.saturating_sub(1));
     if at_end {
         state.gate.mark_scrolled_to_end();
-        let _ = unsafe { SetWindowTextW(state.scroll_hint_hwnd, w!("")) };
+        let wide = to_wide(&state.default_hint);
+        let _ = unsafe { SetWindowTextW(state.scroll_hint_hwnd, PCWSTR(wide.as_ptr())) };
+        let _ = unsafe {
+            windows::Win32::Graphics::Gdi::InvalidateRect(Some(state.scroll_hint_hwnd), None, false)
+        };
+    }
+}
+
+fn restore_prev_foreground(modal_hwnd: HWND, prev_fg: HWND) {
+    if !prev_fg.0.is_null() && prev_fg != modal_hwnd && unsafe { IsWindow(Some(prev_fg)) }.as_bool() {
+        let _ = unsafe { SetForegroundWindow(prev_fg) };
+    }
+}
+
+fn draw_opensky_header_badge(hdc: HDC, scale: f32, win_w: i32, header_y: i32) {
+    let s = |d: f32| -> i32 { (d * scale).round() as i32 };
+    unsafe {
+        let sky_brush = CreateSolidBrush(COLORREF(SKY_COLOR));
+        let sky_pen = CreatePen(PS_SOLID, 1, COLORREF(SKY_COLOR));
+        let prev_b = SelectObject(hdc, HGDIOBJ(sky_brush.0));
+        let prev_p = SelectObject(hdc, HGDIOBJ(sky_pen.0));
+        let _ = RoundRect(hdc, s(14.0), s(9.0), s(40.0), s(35.0), s(8.0), s(8.0));
+
+        // Buddy geometric compass horizon mark (neutral sky motif).
+        let white_pen = CreatePen(PS_SOLID, s(1.5).max(1), COLORREF(TEXT_LIGHT));
+        SelectObject(hdc, HGDIOBJ(white_pen.0));
+        let _ = Ellipse(hdc, s(19.0), s(14.0), s(35.0), s(30.0));
+        let _ = MoveToEx(hdc, s(21.0), s(22.0), None);
+        let _ = LineTo(hdc, s(33.0), s(22.0));
+
+        let div_pen: HPEN = CreatePen(PS_SOLID, 1, COLORREF(BORDER_COLOR));
+        SelectObject(hdc, HGDIOBJ(div_pen.0));
+        let _ = MoveToEx(hdc, 0, header_y, None);
+        let _ = LineTo(hdc, win_w, header_y);
+
+        SelectObject(hdc, prev_b);
+        SelectObject(hdc, prev_p);
+        let _ = DeleteObject(HGDIOBJ(div_pen.0));
+        let _ = DeleteObject(HGDIOBJ(white_pen.0));
+        let _ = DeleteObject(HGDIOBJ(sky_pen.0));
+        let _ = DeleteObject(HGDIOBJ(sky_brush.0));
+    }
+}
+
+fn draw_well_frame(hdc: HDC, rect: RECT, scale: f32) {
+    let rad = (10.0 * scale).round() as i32;
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(PANEL_COLOR));
+        let pen = CreatePen(PS_SOLID, 1, COLORREF(BORDER_COLOR));
+        let prev_b = SelectObject(hdc, HGDIOBJ(brush.0));
+        let prev_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, rad, rad);
+        SelectObject(hdc, prev_b);
+        SelectObject(hdc, prev_p);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+fn paint_owner_button(dis: &DRAWITEMSTRUCT, state: &ModalState) {
+    let id = dis.CtlID as usize;
+    let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+    let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let focused = (dis.itemState.0 & ODS_FOCUS.0) != 0;
+    let r = dis.rcItem;
+    let s = state.scale;
+
+    let (fill_c, border_c, text_c, text_str): (u32, u32, u32, &str) = match id {
+        ID_ALLOW => {
+            if disabled {
+                (0x0047_271A, BORDER_COLOR, TEXT_MUTED, "Allow")
+            } else if pressed {
+                (0x00FA_E3D3, TEXT_LIGHT, BG_COLOR, "Allow")
+            } else {
+                (TEXT_LIGHT, TEXT_LIGHT, BG_COLOR, "Allow")
+            }
+        }
+        ID_DENY => {
+            if pressed {
+                (BORDER_COLOR, SKY_COLOR, TEXT_LIGHT, &state.no_label)
+            } else {
+                (SURFACE_TOP_COLOR, BORDER_COLOR, TEXT_LIGHT, &state.no_label)
+            }
+        }
+        ID_STOP => {
+            if pressed {
+                (STOP_FG, STOP_FG, BG_COLOR, "")
+            } else {
+                (STOP_BG, BORDER_COLOR, STOP_FG, "")
+            }
+        }
+        _ => (SURFACE_TOP_COLOR, BORDER_COLOR, TEXT_LIGHT, ""),
+    };
+
+    unsafe {
+        let bg = CreateSolidBrush(COLORREF(BG_COLOR));
+        let _ = FillRect(dis.hDC, &r, bg);
+        let _ = DeleteObject(HGDIOBJ(bg.0));
+
+        let fill = CreateSolidBrush(COLORREF(fill_c));
+        let pen_c = if focused && !disabled { SKY_COLOR } else { border_c };
+        let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, COLORREF(pen_c));
+        let prev_b = SelectObject(dis.hDC, HGDIOBJ(fill.0));
+        let prev_p = SelectObject(dis.hDC, HGDIOBJ(pen.0));
+        let rad = if id == ID_STOP {
+            (14.0 * s).round() as i32
+        } else {
+            (16.0 * s).round() as i32
+        };
+        let _ = RoundRect(dis.hDC, r.left, r.top, r.right, r.bottom, rad, rad);
+
+        if id == ID_STOP {
+            let sq = CreateSolidBrush(COLORREF(text_c));
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
+            let half = (5.0 * s).round().max(4.0) as i32;
+            let icon_r = RECT {
+                left: cx - half,
+                top: cy - half,
+                right: cx + half,
+                bottom: cy + half,
+            };
+            let _ = FillRect(dis.hDC, &icon_r, sq);
+            let _ = DeleteObject(HGDIOBJ(sq.0));
+        } else {
+            SetBkMode(dis.hDC, TRANSPARENT);
+            SetTextColor(dis.hDC, COLORREF(text_c));
+            let mut label_w = to_wide(text_str);
+            let len = label_w.len().saturating_sub(1);
+            let mut tr = r;
+            let _ = DrawTextW(
+                dis.hDC,
+                &mut label_w[..len],
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        SelectObject(dis.hDC, prev_b);
+        SelectObject(dis.hDC, prev_p);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(fill.0));
     }
 }
 
@@ -647,31 +956,43 @@ fn draw_marker_copy(src: &Bgra, marker: Option<RectPx>) -> Bgra {
     };
     let w = copy.width as i32;
     let h = copy.height as i32;
-    let x0 = r.x.clamp(0, w - 1);
-    let y0 = r.y.clamp(0, h - 1);
-    let x1 = r.right().clamp(0, w - 1);
-    let y1 = r.bottom().clamp(0, h - 1);
+    let x0 = (r.x - 4).clamp(0, w - 1);
+    let y0 = (r.y - 4).clamp(0, h - 1);
+    let x1 = (r.right() + 4).clamp(0, w - 1);
+    let y1 = (r.bottom() + 4).clamp(0, h - 1);
+    // Outer white contrast halo matching Opensky highlight rings (`0 0 0 2px #ffffff`).
+    let outer_x0 = (x0 - 2).max(0);
+    let outer_y0 = (y0 - 2).max(0);
+    let outer_x1 = (x1 + 2).min(w - 1);
+    let outer_y1 = (y1 + 2).min(h - 1);
     for t in 0..2 {
+        for x in outer_x0..=outer_x1 {
+            set_px_bgra(&mut copy, x, (outer_y0 + t).min(h - 1), [0xFF, 0xFF, 0xFF, 0xFF]);
+            set_px_bgra(&mut copy, x, (outer_y1 - t).max(0), [0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        for y in outer_y0..=outer_y1 {
+            set_px_bgra(&mut copy, (outer_x0 + t).min(w - 1), y, [0xFF, 0xFF, 0xFF, 0xFF]);
+            set_px_bgra(&mut copy, (outer_x1 - t).max(0), y, [0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+    }
+    // Primary 3 px Opensky `sky` ring (#268bff -> BGRA 0xFF, 0x8B, 0x26).
+    for t in 0..3 {
         for x in x0..=x1 {
-            set_px(&mut copy, x, (y0 + t).min(h - 1));
-            set_px(&mut copy, x, (y1 - t).max(0));
+            set_px_bgra(&mut copy, x, (y0 + t).min(h - 1), [0xFF, 0x8B, 0x26, 0xFF]);
+            set_px_bgra(&mut copy, x, (y1 - t).max(0), [0xFF, 0x8B, 0x26, 0xFF]);
         }
         for y in y0..=y1 {
-            set_px(&mut copy, (x0 + t).min(w - 1), y);
-            set_px(&mut copy, (x1 - t).max(0), y);
+            set_px_bgra(&mut copy, (x0 + t).min(w - 1), y, [0xFF, 0x8B, 0x26, 0xFF]);
+            set_px_bgra(&mut copy, (x1 - t).max(0), y, [0xFF, 0x8B, 0x26, 0xFF]);
         }
     }
     copy
 }
 
-fn set_px(img: &mut Bgra, x: i32, y: i32) {
+fn set_px_bgra(img: &mut Bgra, x: i32, y: i32, bgra: [u8; 4]) {
     let idx = (y as usize * img.width as usize + x as usize) * 4;
     if idx + 4 <= img.data.len() {
-        // Amber highlight box (BGRA order).
-        img.data[idx] = 0x0B;
-        img.data[idx + 1] = 0x9E;
-        img.data[idx + 2] = 0xF5;
-        img.data[idx + 3] = 0xFF;
+        img.data[idx..idx + 4].copy_from_slice(&bgra);
     }
 }
 
@@ -708,27 +1029,21 @@ fn add_static(
     hwnd
 }
 
-fn add_button(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    font: HFONT,
-    id: usize,
-) -> HWND {
+fn add_button(parent: HWND, text: &str, r: CtrlRect, font: HFONT, id: usize) -> HWND {
     let wide = to_wide(text);
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
             PCWSTR(wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            x,
-            y,
-            w,
-            h,
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW as u32),
+            r.x,
+            r.y,
+            r.w,
+            r.h,
             Some(parent),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _)),
             None,
@@ -784,22 +1099,6 @@ fn cleanup_gdi(state: &ModalState, f1: HFONT, f2: HFONT, f3: HFONT) {
     }
 }
 
-fn category_label(category: RiskCategory) -> &'static str {
-    match category {
-        RiskCategory::None => "REVIEW",
-        RiskCategory::SendMessage => "SEND",
-        RiskCategory::Delete => "DELETE",
-        RiskCategory::Money => "MONEY",
-        RiskCategory::Credentials => "CREDENTIAL",
-        RiskCategory::InstallOrSystem => "SYSTEM",
-        RiskCategory::CloseWindow => "CLOSE",
-        RiskCategory::ShellDestructive => "SHELL",
-        RiskCategory::ExternalTainted => "TAINTED",
-        RiskCategory::ProtectedApp => "PROTECTED",
-        RiskCategory::HardDeny => "BLOCKED",
-    }
-}
-
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
@@ -848,5 +1147,37 @@ mod tests {
         assert!(!payload_requires_scroll(&"a".repeat(280), false));
         assert!(payload_requires_scroll("1\n2\n3\n4\n5\n6\n7\n8\n9", false));
         assert!(!payload_requires_scroll("1\n2\n3\n4\n5\n6\n7\n8", false));
+    }
+
+    #[test]
+    fn format_review_copy_uses_natural_questions_and_escapes_os_facts() {
+        let req = ReviewRequest {
+            approval_id: "id".into(),
+            action_verb: "click".into(),
+            target_name: "Place\u{200B} Order".into(),
+            front_app: "chrome.exe".into(),
+            payload_text: "click Place Order".into(),
+            category: RiskCategory::Money,
+            reason: "money rule".into(),
+            spoken_allowed: false,
+            preview_crop: None,
+            marker_in_preview: None,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        };
+        let copy = format_review_copy(&req);
+        assert_eq!(copy.title, "Approve this payment or purchase?");
+        assert_eq!(copy.no_label, "Keep it");
+        assert!(copy.subtitle.contains("Place⟨U+200B⟩ Order"));
+        assert!(copy.hint.contains("Voice can't approve this"));
+
+        let send_req = ReviewRequest {
+            category: RiskCategory::SendMessage,
+            spoken_allowed: true,
+            ..req
+        };
+        let send_copy = format_review_copy(&send_req);
+        assert_eq!(send_copy.title, "Send or publish this?");
+        assert_eq!(send_copy.no_label, "Don't send");
+        assert!(send_copy.hint.contains("Say \"Allow\""));
     }
 }

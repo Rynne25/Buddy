@@ -110,11 +110,20 @@ pub fn parse(input: &str, ctx: &mut FastPathContext) -> Option<FastCommand> {
 pub fn parse_at(input: &str, ctx: &mut FastPathContext, now: Instant) -> Option<FastCommand> {
     let raw = strip_invisible(input);
     let raw_trimmed = raw.trim();
-    if raw_trimmed.is_empty() || has_clause_separator(raw_trimmed) {
+    if raw_trimmed.is_empty() {
         return None;
     }
 
-    let (nfc_raw, folded_raw) = normalize_vi_en_pair(raw_trimmed);
+    // Preserve explicit `type ...` payloads with trailing punctuation, while tolerating a single
+    // trailing `,` injected by speech transcription on standalone commands like `"dừng,"`.
+    let candidate = extract_type_payload(raw_trimmed)
+        .map(|_| raw_trimmed)
+        .unwrap_or_else(|| raw_trimmed.strip_suffix(',').map(str::trim_end).unwrap_or(raw_trimmed));
+    if candidate.is_empty() || has_clause_separator(candidate) {
+        return None;
+    }
+
+    let (nfc_raw, folded_raw) = normalize_vi_en_pair(candidate);
     let nfc = trim_trailing_punct(&nfc_raw);
     let folded = trim_trailing_punct(&folded_raw);
     if folded.is_empty() || has_clause_joiner(&folded) {
@@ -149,7 +158,7 @@ pub fn parse_at(input: &str, ctx: &mut FastPathContext, now: Instant) -> Option<
     }
 
     // Match navigation before `type` so unaccented `"go back"` is never parsed as `"gõ back"`.
-    if let Some(text) = extract_type_payload(raw_trimmed) {
+    if let Some(text) = extract_type_payload(candidate) {
         return Some(FastCommand::Action(DesktopAction::Type { text }));
     }
 
@@ -183,7 +192,7 @@ fn has_clause_joiner(folded: &str) -> bool {
 }
 
 fn trim_trailing_punct(s: &str) -> String {
-    s.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '\u{2026}'))
+    s.trim_end_matches(['.', '!', '?', '\u{2026}'])
         .trim()
         .to_string()
 }
@@ -818,6 +827,9 @@ mod tests {
         assert_eq!(p("bật live"), Some(FastCommand::ToggleLive));
         assert_eq!(p("đồng ý"), Some(FastCommand::ConsentAllow));
         assert_eq!(p("cho phép"), Some(FastCommand::ConsentAllow));
+        assert_eq!(p("cho phép,"), Some(FastCommand::ConsentAllow));
+        assert_eq!(p("dừng,"), Some(FastCommand::Action(DesktopAction::Stop)));
+        assert_eq!(p("dừng, rồi mở chrome"), None);
         assert_eq!(p("từ chối"), Some(FastCommand::ConsentDeny));
         assert_eq!(p("không"), Some(FastCommand::ConsentDeny));
     }

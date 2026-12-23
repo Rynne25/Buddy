@@ -164,6 +164,12 @@ fn drive_move_smooth(x: i32, y: i32, cancel: &AtomicBool, cursor_cb: &dyn Fn(i32
     Ok(())
 }
 
+/// Returns the current physical cursor position in virtual-screen coordinates.
+pub fn current_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok().map(|_| (pt.x, pt.y))
+}
+
 fn restore_cursor_if_saved(home: Option<POINT>) {
     if let Some(pt) = home {
         std::thread::sleep(CURSOR_RESTORE_DELAY);
@@ -171,16 +177,28 @@ fn restore_cursor_if_saved(home: Option<POINT>) {
     }
 }
 
-fn send_click(
+struct SendClickArgs<'a> {
     button: MouseButton,
     double: bool,
     px: i32,
     py: i32,
     save_restore: bool,
     drive_smooth: bool,
-    cancel: &AtomicBool,
-    cursor_cb: &dyn Fn(i32, i32),
-) -> Result<()> {
+    cancel: &'a AtomicBool,
+    cursor_cb: &'a dyn Fn(i32, i32),
+}
+
+fn send_click(args: SendClickArgs<'_>) -> Result<()> {
+    let SendClickArgs {
+        button,
+        double,
+        px,
+        py,
+        save_restore,
+        drive_smooth,
+        cancel,
+        cursor_cb,
+    } = args;
     let home = if save_restore {
         let mut pt = POINT::default();
         unsafe { GetCursorPos(&mut pt) }.ok().map(|_| pt)
@@ -299,16 +317,16 @@ pub fn execute_action(
             let (px, py) = find_hit_point(expected_hwnd, *x, *y, target_ax).ok_or_else(|| {
                 BuddyError::Input(format!("hit target at ({x}, {y}) is not owned by {expected_hwnd:#x}"))
             })?;
-            send_click(
-                *button,
-                false,
+            send_click(SendClickArgs {
+                button: *button,
+                double: false,
                 px,
                 py,
-                mode == ControlMode::Smart,
-                mode == ControlMode::Drive,
+                save_restore: mode == ControlMode::Smart,
+                drive_smooth: mode == ControlMode::Drive,
                 cancel,
                 cursor_cb,
-            )?;
+            })?;
             Ok(format!("{mode:?}: clicked ({px}, {py})"))
         }
         DesktopAction::DoubleClick { x, y, .. } => {
@@ -316,16 +334,16 @@ pub fn execute_action(
             let (px, py) = find_hit_point(expected_hwnd, *x, *y, target_ax).ok_or_else(|| {
                 BuddyError::Input(format!("hit target at ({x}, {y}) is not owned by {expected_hwnd:#x}"))
             })?;
-            send_click(
-                MouseButton::Left,
-                true,
+            send_click(SendClickArgs {
+                button: MouseButton::Left,
+                double: true,
                 px,
                 py,
-                mode == ControlMode::Smart,
-                mode == ControlMode::Drive,
+                save_restore: mode == ControlMode::Smart,
+                drive_smooth: mode == ControlMode::Drive,
                 cancel,
                 cursor_cb,
-            )?;
+            })?;
             Ok(format!("{mode:?}: double-clicked ({px}, {py})"))
         }
         DesktopAction::Scroll { x, y, dx, dy } => {

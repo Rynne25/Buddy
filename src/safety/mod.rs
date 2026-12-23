@@ -4,8 +4,8 @@ pub mod shell;
 
 pub use approval::{ApprovalStore, ApprovalToken, DEFAULT_APPROVAL_TTL, DEFAULT_REVIEW_TIMEOUT_MS};
 pub use keywords::{
-    classify_risk, escape_visible, is_benign_clear_label, max_risk, normalize_vi_en,
-    normalize_vi_en_pair, risk_rank, strip_invisible,
+    classify_risk, escape_visible, is_benign_clear_label, is_benign_ui_nav_label, max_risk,
+    normalize_vi_en, normalize_vi_en_pair, risk_rank, strip_invisible,
 };
 pub use shell::{
     is_registry_write, is_shell_hard_deny, normalize_shell_evasion, run_ps_cmdlet,
@@ -1369,6 +1369,78 @@ mod tests {
                 category: RiskCategory::ExternalTainted,
                 ..
             }
+        ));
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &DesktopAction::Click {
+                    x: 420,
+                    y: 90,
+                    button: MouseButton::Left,
+                    target_name: Some("Xóa chữ tìm kiếm".into()),
+                },
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None,
+            ),
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &DesktopAction::Click {
+                    x: 420,
+                    y: 90,
+                    button: MouseButton::Left,
+                    target_name: Some("Clear search text".into()),
+                },
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None,
+            ),
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &DesktopAction::Click {
+                    x: 420,
+                    y: 90,
+                    button: MouseButton::Left,
+                    target_name: Some("Xóa lịch sử tìm kiếm".into()),
+                },
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None,
+            ),
+            Verdict::Ask {
+                category: RiskCategory::Delete,
+                ..
+            }
+        ));
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &DesktopAction::KeyPress {
+                    keys: vec!["ctrl".into(), "a".into()],
+                },
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None,
+            ),
+            Verdict::Allow
         ));
     }
 }

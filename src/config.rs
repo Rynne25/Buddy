@@ -258,12 +258,14 @@ mod tests {
         let missing = load_config_from(&path).unwrap();
         assert_eq!(missing.safety_preset, SafetyPreset::Personal);
 
-        let mut cfg = BuddyConfig::default();
-        cfg.aistudio_url = "http://localhost:2048/".into();
-        cfg.api_key_env = Some("BUDDY_TEST_MISSING_ENV_VAR".into());
-        cfg.safety_preset = SafetyPreset::Careful;
-        cfg.control_mode = ControlMode::Guide;
-        cfg.tts_enabled = false;
+        let cfg = BuddyConfig {
+            aistudio_url: "http://localhost:2048/".into(),
+            api_key_env: Some("BUDDY_TEST_MISSING_ENV_VAR".into()),
+            safety_preset: SafetyPreset::Careful,
+            control_mode: ControlMode::Guide,
+            tts_enabled: false,
+            ..BuddyConfig::default()
+        };
 
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path).unwrap();
@@ -286,8 +288,10 @@ mod tests {
         let loaded = load_config_from(&path).unwrap();
         assert_eq!(loaded.safety_preset, SafetyPreset::Personal);
 
-        let mut active = BuddyConfig::default();
-        active.safety_preset = SafetyPreset::Free;
+        let active = BuddyConfig {
+            safety_preset: SafetyPreset::Free,
+            ..BuddyConfig::default()
+        };
         save_config_to(&path, &active).unwrap();
         let disk_raw = fs::read_to_string(&path).unwrap();
         assert!(!disk_raw.contains(r#""free""#));
@@ -335,8 +339,10 @@ mod tests {
     #[test]
     fn resolve_api_key_reads_env_and_ignores_empty() {
         let var = format!("BUDDY_KEY_{}", Uuid::new_v4().simple());
-        let mut cfg = BuddyConfig::default();
-        cfg.api_key_env = Some(var.clone());
+        let cfg = BuddyConfig {
+            api_key_env: Some(var.clone()),
+            ..BuddyConfig::default()
+        };
         assert_eq!(resolve_api_key(&cfg), None);
 
         // SAFETY: unique UUID-suffixed env var scoped exclusively to this test.

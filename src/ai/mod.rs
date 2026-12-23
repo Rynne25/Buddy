@@ -147,7 +147,7 @@ pub fn desktop_tool_declarations() -> Value {
         },
         {
             "name": "open_app",
-            "description": "Open an installed Windows application by name.",
+            "description": "Open an installed Windows application by name (prefer over taskbar clicks).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -158,7 +158,7 @@ pub fn desktop_tool_declarations() -> Value {
         },
         {
             "name": "open_url",
-            "description": "Open an http/https URL in the default browser.",
+            "description": "Open an http/https URL in the default browser (prefer over clicking browser bars or taskbar icons).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -169,7 +169,7 @@ pub fn desktop_tool_declarations() -> Value {
         },
         {
             "name": "focus_window",
-            "description": "Bring a window matching title or app name to the foreground.",
+            "description": "Bring a window matching title or app name to the foreground (prefer over taskbar clicks).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -576,6 +576,7 @@ pub fn system_prompt_bilingual(control_mode: ControlMode, preset: SafetyPreset) 
          - When typing a new query into a search bar or text box that already contains text, click the clear (X) button or press `Ctrl+a` then `BackSpace` before typing so old text is replaced instead of appended.\n\
          - Khi nhập từ khóa mới vào ô tìm kiếm hoặc ô văn bản đã có chữ cũ, luôn bấm nút xóa (X) hoặc nhấn `Ctrl+a` rồi `BackSpace` trước khi gõ để tránh nối chồng chữ.\n\
          - Prefer `open_url` or `focus_window` over clicking taskbar icons. Do not ask the user to confirm routine navigation, focusing, clearing search boxes, or typing search queries.\n\
+         - When clearing or replacing text in a search/input box, click its clear button (`target_name: \"Clear search\"` / `\"Xóa tìm kiếm\"`) or press `ctrl+a` then `backspace`/type; never label a clear button `\"Delete\"`.\n\
          - Reply briefly in the user's language (VI or EN). Do not narrate trivial steps; act cleanly or call `stop` when done.\n\
          - {mode_line}\n\
          - {preset_line}"

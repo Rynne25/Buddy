@@ -118,7 +118,9 @@ fn word_re(pattern: &str) -> Regex {
 struct RiskPatterns {
     harmless_exact: Regex,
     backout_exact: Regex,
+    clear_forbidden: Regex,
     clear_input_exact: Regex,
+    ui_nav_exact: Regex,
     shell_destructive: Regex,
     money_nfc: Regex,
     money_folded: Regex,
@@ -141,10 +143,17 @@ static PATTERNS: LazyLock<RiskPatterns> = LazyLock::new(|| RiskPatterns {
         r"(?i)^(?:cancel|no|not now|don't.*|keep.*|close|back|dismiss|never mind|hủy|huỷ|không|để sau|giữ lại|đóng|quay lại|bỏ qua|thôi|huy|khong|de sau|giu lai|dong|quay lai|bo qua|thoi)$",
     )
     .expect("backout regex"),
+    clear_forbidden: word_re(
+        r"history|data|account|all|file|files|folder|folders|directory|email|mail|message|messages|chat|post|posts|comment|comments|cache|cookie|cookies|saved|permanently|trash|recycle|bookmark|bookmarks|contact|contacts|photo|photos|video|videos|note|notes|tab|tabs|password|passwords|lich\s+su|du\s+lieu|tai\s+khoan|tat\s+ca|het|tep|thu\s+muc|tin\s+nhan|bai\s+viet|binh\s+luan|da\s+luu|vinh\s+vien|thung\s+rac|mat\s+khau",
+    ),
     clear_input_exact: Regex::new(
-        r"(?i)^(?:clear|clear (?:search|query|text|input|field|box|filter)|erase|xóa|xoá|xoa|xóa (?:chữ|chu|ô|o|ô tìm kiếm|o tim kiem|tìm kiếm|tim kiem|từ khóa|tu khoa|nội dung|noi dung|thanh tìm kiếm|thanh tim kiem)|xoá (?:chữ|ô|ô tìm kiếm|tìm kiếm|từ khóa|nội dung|thanh tìm kiếm)|nút xóa|nut xoa|nút xoá)$",
+        r"(?i)^(?:clear|erase|xoa|nut\s+xoa|(?:clear|reset|erase)(?:\s+(?:the|current|this))?\s+(?:search|query|text|input|keyword|keywords|phrase|term|box|bar|field|filter)(?:\s+(?:text|query|box|bar|field|input|button))?|(?:nut\s+)?(?:xoa|dat\s+lai|bo)(?:\s+(?:chu|tu\s+khoa|cum\s+tu|noi\s+dung|van\s+ban|o|thanh))?(?:\s+(?:trong|cua|tren))?(?:\s+(?:o|thanh))?\s+(?:tim\s+kiem|chu|tu\s+khoa|cum\s+tu|noi\s+dung|van\s+ban|bo\s+loc)(?:\s+(?:nay|hien\s+tai|nut))?|(?:nut\s+)?(?:xoa|xoá)\s+(?:chu|o|tim\s+kiem|tu\s+khoa|cum\s+tu|noi\s+dung|van\s+ban|thanh))$",
     )
     .expect("clear input regex"),
+    ui_nav_exact: Regex::new(
+        r"(?i)^(?:search|search\s+(?:box|bar|input|button)|address\s+bar|address\s+and\s+search\s+bar|home|back|forward|refresh|reload|play|pause|next|previous|mute|unmute|skip|skip\s+ads?|fullscreen|shorts|explore|trending|new\s+tab|tim\s+kiem|o\s+tim\s+kiem|thanh\s+tim\s+kiem|thanh\s+dia\s+chi|trang\s+chu|quay\s+lai|tai\s+lai|phat|tam\s+dung|tiep\s+theo|truoc|tat\s+tieng|bat\s+tieng|bo\s+qua|bo\s+qua\s+quang\s+cao|toan\s+man\s+hinh|kham\s+pha|thinh\s+hanh|tab\s+moi)$",
+    )
+    .expect("ui nav regex"),
     shell_destructive: word_re(
         r"rm\s+-[a-z]*(?:rf|fr)|format-volume|clear-disk|initialize-disk|remove-partition|remove-volume|diskpart|bcdedit|cipher\s+/w|vssadmin[^\n]*delete|deltree|drop\s+table|set-mppreference|add-mppreference|invoke-expression|iex|encodedcommand|sudo|:\(\)\s*\{|mkfs|dd\s+if=\S+|shutdown\s+[/\-][a-z0-9]+|stop-computer|restart-computer",
     ),
@@ -215,13 +224,39 @@ pub fn classify_risk(text: &str) -> RiskCategory {
     RiskCategory::None
 }
 
-/// Returns true for unambiguous single-field clear labels (e.g. search box clear button `"Xóa"`, `"Clear search"`).
+/// Returns true for unambiguous single-field clear labels (e.g. `"Xóa"`, `"Xóa chữ tìm kiếm"`, `"Clear search"`).
+/// Explicitly rejects dangerous targets like `"Xóa lịch sử tìm kiếm"` or `"Clear all data"`.
 pub fn is_benign_clear_label(text: &str) -> bool {
-    let (nfc, folded) = normalize_vi_en_pair(text);
-    if nfc.is_empty() && folded.is_empty() {
+    let raw = strip_invisible(text);
+    let trimmed = raw.trim();
+    if matches!(trimmed, "×" | "✕" | "✖" | "⌫") {
+        return true;
+    }
+
+    let cleaned = trimmed
+        .trim_end_matches(['…', '.', '×', '✕', '✖'])
+        .replace("(×)", "")
+        .replace("(✕)", "")
+        .replace("(x)", "")
+        .replace("(Esc)", "")
+        .replace("(esc)", "");
+    let (nfc, folded) = normalize_vi_en_pair(&cleaned);
+    if folded.is_empty() {
         return false;
     }
-    PATTERNS.clear_input_exact.is_match(&nfc) || PATTERNS.clear_input_exact.is_match(&folded)
+    if PATTERNS.clear_forbidden.is_match(&nfc) || PATTERNS.clear_forbidden.is_match(&folded) {
+        return false;
+    }
+    PATTERNS.clear_input_exact.is_match(&folded) || PATTERNS.clear_input_exact.is_match(&nfc)
+}
+
+/// Returns true for routine non-destructive navigation/search/media labels (never matching risk rules).
+pub fn is_benign_ui_nav_label(text: &str) -> bool {
+    let (_, folded) = normalize_vi_en_pair(text);
+    if folded.is_empty() || classify_risk(text) != RiskCategory::None {
+        return false;
+    }
+    PATTERNS.ui_nav_exact.is_match(&folded)
 }
 
 /// Numeric severity rank for monotonic escalation (higher = stricter).
@@ -247,5 +282,64 @@ pub fn max_risk(a: RiskCategory, b: RiskCategory) -> RiskCategory {
         b
     } else {
         a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benign_clear_label_covers_search_clear_variants_only() {
+        for label in [
+            "×",
+            "✕",
+            "Xóa",
+            "Xoá",
+            "Xóa chữ tìm kiếm",
+            "Xoá chữ tìm kiếm",
+            "Xóa chữ trong ô tìm kiếm",
+            "Xóa nội dung tìm kiếm",
+            "Xóa cụm từ tìm kiếm",
+            "Xóa văn bản tìm kiếm",
+            "Nút xóa tìm kiếm",
+            "Nút xóa chữ tìm kiếm",
+            "Clear",
+            "Clear search",
+            "Clear search text",
+            "Clear search query",
+            "Clear search box",
+            "Reset search",
+            "Clear (×)",
+            "Xóa tìm kiếm...",
+        ] {
+            assert!(is_benign_clear_label(label), "expected benign clear: {label}");
+        }
+
+        for risky in [
+            "Delete",
+            "Xóa file",
+            "Xóa tài khoản",
+            "Xóa lịch sử tìm kiếm",
+            "Clear search history",
+            "Clear browsing data",
+            "Clear all",
+            "Xóa tất cả",
+            "Xóa hết",
+            "Xóa tin nhắn",
+            "Empty trash",
+        ] {
+            assert!(!is_benign_clear_label(risky), "must not skip review: {risky}");
+        }
+    }
+
+    #[test]
+    fn benign_ui_nav_label_allows_routine_controls_and_rejects_risks() {
+        for label in ["Tìm kiếm", "Search", "Search box", "Play", "Skip Ad", "Trang chủ"] {
+            assert!(is_benign_ui_nav_label(label), "expected nav label: {label}");
+        }
+        for label in ["Delete", "Send", "Pay now", "Install", "Close window"] {
+            assert!(!is_benign_ui_nav_label(label), "must reject nav label: {label}");
+        }
     }
 }

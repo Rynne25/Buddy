@@ -453,16 +453,16 @@ impl AudioCapture {
         let thread = thread::Builder::new()
             .name("buddy-audio-mic".into())
             .spawn(move || {
-                run_capture_thread(
+                run_capture_thread(CaptureThreadArgs {
                     preferred_device,
-                    stop_t,
-                    wake_t,
-                    soft_mute_t,
-                    mic_level_t,
-                    echo_t,
+                    stop: stop_t,
+                    wake: wake_t,
+                    soft_mute: soft_mute_t,
+                    mic_level: mic_level_t,
+                    echo_guard: echo_t,
                     chunk_tx,
                     ready_tx,
-                );
+                });
             })
             .map_err(|e| BuddyError::Audio(format!("spawn mic thread failed: {e}")))?;
 
@@ -537,7 +537,7 @@ impl Drop for AudioCapture {
     }
 }
 
-fn run_capture_thread(
+struct CaptureThreadArgs {
     preferred_device: Option<String>,
     stop: Arc<AtomicBool>,
     wake: Arc<OwnedHandle>,
@@ -546,7 +546,19 @@ fn run_capture_thread(
     echo_guard: Arc<Mutex<EchoGuard>>,
     chunk_tx: mpsc::SyncSender<Vec<i16>>,
     ready_tx: mpsc::Sender<Result<(String, AudioEffectsReport)>>,
-) {
+}
+
+fn run_capture_thread(args: CaptureThreadArgs) {
+    let CaptureThreadArgs {
+        preferred_device,
+        stop,
+        wake,
+        soft_mute,
+        mic_level,
+        echo_guard,
+        chunk_tx,
+        ready_tx,
+    } = args;
     let _com = MtaGuard::enter();
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);

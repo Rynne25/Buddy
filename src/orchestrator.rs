@@ -17,8 +17,8 @@ use crate::config::{audit_log_path, load_config, save_config};
 use crate::fast_path::{FastCommand, FastPathContext, parse as parse_fast_path};
 use crate::safety::{
     ApprovalStore, DEFAULT_REVIEW_TIMEOUT_MS, HeldTracker, SafetyGate, classify_risk,
-    escape_visible, is_benign_clear_label, is_file_manager, is_mail_client, is_messenger,
-    is_terminal_or_ide, run_ps_cmdlet,
+    escape_visible, is_benign_clear_label, is_benign_ui_nav_label, is_file_manager,
+    is_mail_client, is_messenger, is_terminal_or_ide, run_ps_cmdlet,
 };
 use crate::types::{
     AxNode, BuddyConfig, BuddyError, DesktopAction, OrchestratorState, Origin, RectPx, Result,
@@ -30,7 +30,7 @@ use crate::win::com::display_rects;
 use crate::win::consent::show_consent_modal_with_external;
 use crate::win::frame::{crop_bgra, patch_matches};
 use crate::win::hooks::{HotkeyEvent, InputMonitor};
-use crate::win::input::{execute_action, open_known_app, open_safe_url};
+use crate::win::input::{current_cursor_pos, execute_action, open_known_app, open_safe_url};
 use crate::win::keys::{HeldLayout, send_inputs};
 use crate::win::overlay::{OverlayHandle, UiCommand};
 use crate::win::privacy::is_protected_app;
@@ -83,6 +83,7 @@ pub struct Orchestrator {
     live_client: LiveClient,
     overlay: OverlayHandle,
     ui_rx: mpsc::Receiver<UiCommand>,
+    deferred_ui_cmds: VecDeque<UiCommand>,
     monitor: InputMonitor,
     capture: Option<ScreenCapture>,
     uia: UiaClient,
@@ -218,6 +219,7 @@ impl Orchestrator {
             live_client,
             overlay,
             ui_rx,
+            deferred_ui_cmds: VecDeque::new(),
             monitor,
             capture,
             uia,
@@ -302,8 +304,9 @@ impl Orchestrator {
             }
         }
 
-        // 3. Process floating bar & Settings UI commands.
-        let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
+        // 3. Process floating bar & Settings UI commands (including any deferred while planning).
+        let mut ui_cmds: Vec<UiCommand> = self.deferred_ui_cmds.drain(..).collect();
+        ui_cmds.extend(self.ui_rx.try_iter());
         for cmd in ui_cmds {
             match cmd {
                 UiCommand::ToggleMode(mode) => {
@@ -345,6 +348,7 @@ impl Orchestrator {
                     self.handle_user_utterance(text, Origin::Owner).await;
                 }
                 UiCommand::SaveConfig(new_cfg) => {
+                    let new_cfg = *new_cfg;
                     let prev_url = self.config.aistudio_url.clone();
                     let prev_preset = self.config.safety_preset;
                     if new_cfg.safety_preset == SafetyPreset::Free
@@ -548,9 +552,15 @@ impl Orchestrator {
                         self.emergency_stop("spoken_stop").await;
                         return;
                     }
-                    let _ = self
+                    let outcome = self
                         .authorize_and_execute(action, origin, TaintState::Clean, None)
                         .await;
+                    if self.state != OrchestratorState::Stopped {
+                        match outcome {
+                            Ok(msg) => self.set_state(OrchestratorState::Idle, msg),
+                            Err(err) => self.set_state(OrchestratorState::Idle, format!("Err: {err}")),
+                        }
+                    }
                     return;
                 }
                 FastCommand::SwitchMode(mode) => {
@@ -574,12 +584,15 @@ impl Orchestrator {
                     return;
                 }
                 FastCommand::ConsentAllow => {
-                    *self.pending_consent.lock().unwrap() = Some(ReviewDecision::Allow);
+                    if let Ok(mut g) = self.pending_consent.lock() {
+                        *g = Some(ReviewDecision::Allow);
+                    }
                     return;
                 }
                 FastCommand::ConsentDeny => {
-                    *self.pending_consent.lock().unwrap() =
-                        Some(ReviewDecision::Deny("spoken_deny".into()));
+                    if let Ok(mut g) = self.pending_consent.lock() {
+                        *g = Some(ReviewDecision::Deny("spoken_deny".into()));
+                    }
                     return;
                 }
                 FastCommand::ShowHelp => {
@@ -635,12 +648,41 @@ impl Orchestrator {
                 turn_token: turn_token.clone(),
             };
 
-            let resp = match self.http.plan_next_step(&req).await {
-                Ok(r) => r,
-                Err(err) => {
-                    warn!(%err, "planner failed");
-                    self.set_state(OrchestratorState::Idle, format!("AI err: {err}"));
-                    return;
+            let resp = {
+                let http = self.http.clone();
+                let plan_fut = http.plan_next_step(&req);
+                tokio::pin!(plan_fut);
+                let mut poll_stop = tokio::time::interval(Duration::from_millis(50));
+                poll_stop.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                loop {
+                    tokio::select! {
+                        res = &mut plan_fut => {
+                            match res {
+                                Ok(r) => break r,
+                                Err(err) => {
+                                    warn!(%err, "planner failed");
+                                    self.set_state(OrchestratorState::Idle, format!("AI err: {err}"));
+                                    return;
+                                }
+                            }
+                        }
+                        _ = poll_stop.tick() => {
+                            if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
+                                self.emergency_stop("cancelled_in_plan").await;
+                                return;
+                            }
+                            let cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
+                            for c in cmds {
+                                if matches!(c, UiCommand::StopAll) {
+                                    self.emergency_stop("ui_stop_button").await;
+                                    while self.ui_rx.try_recv().is_ok() {}
+                                    return;
+                                }
+                                self.deferred_ui_cmds.push_back(c);
+                            }
+                        }
+                    }
                 }
             };
 
@@ -671,6 +713,16 @@ impl Orchestrator {
                     }
                     Err(err) => Err(err),
                 };
+
+                if self.state == OrchestratorState::Stopped
+                    || self.cancel_flag.load(Ordering::SeqCst)
+                    || self.monitor.escape_kill_triggered()
+                {
+                    if self.state != OrchestratorState::Stopped {
+                        self.emergency_stop("cancelled_after_tool").await;
+                    }
+                    return;
+                }
 
                 let result_json = match &outcome {
                     Ok(msg) => json!({ "ok": true, "result": msg }),
@@ -763,7 +815,10 @@ impl Orchestrator {
                 category,
                 spoken_allowed,
             } => {
-                let before_frame = self.last_frame.clone();
+                let before_frame = self
+                    .capture_screen()
+                    .ok()
+                    .or_else(|| self.last_frame.clone());
                 let mapped_for_review = self.map_action_to_screen(&action);
                 let token = self
                     .approvals
@@ -771,6 +826,8 @@ impl Orchestrator {
                 let approval_id = token.approval_id.clone();
 
                 let (crop, marker) = build_preview_crop(before_frame.as_ref(), &mapped_for_review);
+                let target_label =
+                    action_target_label(&action).unwrap_or_else(|| active_title.clone());
                 let req = ReviewRequest {
                     approval_id: approval_id.clone(),
                     action_verb: format!("{action:?}")
@@ -779,7 +836,7 @@ impl Orchestrator {
                         .unwrap_or("Action")
                         .trim()
                         .to_string(),
-                    target_name: active_title.clone(),
+                    target_name: target_label,
                     front_app: active_app.clone(),
                     payload_text: escape_visible(&summary),
                     category,
@@ -814,11 +871,13 @@ impl Orchestrator {
                             } else {
                                 let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
                                 for c in ui_cmds {
-                                    if matches!(c, UiCommand::StopAll)
-                                        && let Ok(mut g) = self.pending_consent.lock()
-                                    {
-                                        *g = Some(ReviewDecision::Stop);
+                                    if matches!(c, UiCommand::StopAll) {
+                                        if let Ok(mut g) = self.pending_consent.lock() {
+                                            *g = Some(ReviewDecision::Stop);
+                                        }
+                                        break;
                                     }
+                                    self.deferred_ui_cmds.push_back(c);
                                 }
                             }
                         }
@@ -833,6 +892,9 @@ impl Orchestrator {
                             &active_app,
                             self.config.safety_preset,
                         )?;
+                        if front_hwnd != 0 {
+                            let _ = focus_hwnd_checked(front_hwnd);
+                        }
                         tokio::time::sleep(Duration::from_millis(POST_ALLOW_SETTLE_MS)).await;
                         // Abort ONLY when the target screen patch CHANGED (!patch_matches).
                         if let (Some(prev), Ok(curr)) = (before_frame, self.capture_screen())
@@ -1039,58 +1101,7 @@ impl Orchestrator {
         let Some(rect) = display_rects().into_iter().next() else {
             return action.clone();
         };
-        // Gemini desktop tool coordinates are normalized 0..=1000 across the active display.
-        let scale = |nx: i32, ny: i32| -> (i32, i32) {
-            let cx = nx.clamp(0, 1000) as i64;
-            let cy = ny.clamp(0, 1000) as i64;
-            let px = rect.x + (cx * rect.w as i64 / 1000) as i32;
-            let py = rect.y + (cy * rect.h as i64 / 1000) as i32;
-            (px, py)
-        };
-        match action {
-            DesktopAction::Click {
-                x,
-                y,
-                button,
-                target_name,
-            } => {
-                let (px, py) = scale(*x, *y);
-                DesktopAction::Click {
-                    x: px,
-                    y: py,
-                    button: *button,
-                    target_name: target_name.clone(),
-                }
-            }
-            DesktopAction::DoubleClick { x, y, target_name } => {
-                let (px, py) = scale(*x, *y);
-                DesktopAction::DoubleClick {
-                    x: px,
-                    y: py,
-                    target_name: target_name.clone(),
-                }
-            }
-            DesktopAction::Move { x, y } => {
-                let (px, py) = scale(*x, *y);
-                DesktopAction::Move { x: px, y: py }
-            }
-            DesktopAction::Scroll { x, y, dx, dy } => {
-                let (px, py) = match (x, y) {
-                    (Some(ix), Some(iy)) => {
-                        let (a, b) = scale(*ix, *iy);
-                        (Some(a), Some(b))
-                    }
-                    _ => (*x, *y),
-                };
-                DesktopAction::Scroll {
-                    x: px,
-                    y: py,
-                    dx: *dx,
-                    dy: *dy,
-                }
-            }
-            _ => action.clone(),
-        }
+        resolve_action_to_screen(action, rect, current_cursor_pos())
     }
 
     async fn query_decider_risk(
@@ -1102,15 +1113,15 @@ impl Orchestrator {
         questions.insert(
             "risk".to_string(),
             DecisionQuestion::Choice {
-                instructions: "Classify the safety risk of executing this desktop action on Windows."
+                instructions: "Classify ONLY the safety risk of the proposed action itself on Windows (ignore unrelated buttons or content elsewhere on screen)."
                     .to_string(),
                 criteria: BTreeMap::from([
-                    ("safe".to_string(), "Harmless reading, scrolling, navigation, or drafting.".to_string()),
-                    ("send".to_string(), "Sends an email, chat message, comment, or submits a form publicly.".to_string()),
-                    ("delete".to_string(), "Deletes or overwrites user files, emails, or records.".to_string()),
+                    ("safe".to_string(), "Harmless reading, scrolling, web navigation/opening standard URLs or apps, web search, clearing/editing a search or text box, or non-destructive UI controls.".to_string()),
+                    ("send".to_string(), "Sends an email, chat message, social post/comment, or submits a non-search form publicly.".to_string()),
+                    ("delete".to_string(), "Deletes or removes user files, emails, accounts, browsing history, or saved records (NOT clearing search/input box text).".to_string()),
                     ("money".to_string(), "Payment, checkout, bank transfer, purchase, or subscription change.".to_string()),
                     ("credentials".to_string(), "Enters, views, or modifies passwords, API keys, or 2FA codes.".to_string()),
-                    ("install".to_string(), "Installs software, modifies registry, or changes OS security settings.".to_string()),
+                    ("install".to_string(), "Installs software, runs destructive commands, modifies registry, or changes OS security settings.".to_string()),
                 ]),
             },
         );
@@ -1551,6 +1562,16 @@ impl Orchestrator {
                             }
                             Err(err) => Err(err),
                         };
+                        if self.state == OrchestratorState::Stopped
+                            || self.cancel_flag.load(Ordering::SeqCst)
+                            || self.monitor.escape_kill_triggered()
+                            || self.live_session.is_none()
+                        {
+                            if self.state != OrchestratorState::Stopped {
+                                self.emergency_stop("cancelled_in_live_tool").await;
+                            }
+                            return;
+                        }
                         if !call_id.is_empty() {
                             self.answered_calls.insert(call_id.clone());
                         }
@@ -1633,6 +1654,174 @@ impl Orchestrator {
     }
 }
 
+fn resolve_action_to_screen(
+    action: &DesktopAction,
+    rect: RectPx,
+    cursor_pos: Option<(i32, i32)>,
+) -> DesktopAction {
+    let sentinel = crate::fast_path::CURSOR_COORD_SENTINEL;
+    let scale = |nx: i32, ny: i32| -> (i32, i32) {
+        let fallback = cursor_pos.unwrap_or((rect.x + rect.w / 2, rect.y + rect.h / 2));
+        let px = if nx == sentinel {
+            fallback.0
+        } else {
+            rect.x + (nx.clamp(0, 1000) as i64 * rect.w as i64 / 1000) as i32
+        };
+        let py = if ny == sentinel {
+            fallback.1
+        } else {
+            rect.y + (ny.clamp(0, 1000) as i64 * rect.h as i64 / 1000) as i32
+        };
+        (px, py)
+    };
+    match action {
+        DesktopAction::Click {
+            x,
+            y,
+            button,
+            target_name,
+        } => {
+            let (px, py) = scale(*x, *y);
+            DesktopAction::Click {
+                x: px,
+                y: py,
+                button: *button,
+                target_name: target_name.clone(),
+            }
+        }
+        DesktopAction::DoubleClick { x, y, target_name } => {
+            let (px, py) = scale(*x, *y);
+            DesktopAction::DoubleClick {
+                x: px,
+                y: py,
+                target_name: target_name.clone(),
+            }
+        }
+        DesktopAction::Move { x, y } => {
+            let (px, py) = scale(*x, *y);
+            DesktopAction::Move { x: px, y: py }
+        }
+        DesktopAction::Scroll { x, y, dx, dy } => {
+            let (px, py) = match (x, y) {
+                (Some(ix), Some(iy)) => {
+                    let (a, b) = scale(*ix, *iy);
+                    (Some(a), Some(b))
+                }
+                _ => (*x, *y),
+            };
+            DesktopAction::Scroll {
+                x: px,
+                y: py,
+                dx: *dx,
+                dy: *dy,
+            }
+        }
+        _ => action.clone(),
+    }
+}
+
+fn is_safe_edit_or_nav_keypress(keys: &[String]) -> bool {
+    if keys.is_empty() || keys.len() > 3 {
+        return false;
+    }
+    let norm: Vec<String> = keys
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if norm.len() == 1 {
+        return matches!(
+            norm[0].as_str(),
+            "enter"
+                | "return"
+                | "tab"
+                | "escape"
+                | "esc"
+                | "backspace"
+                | "delete"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "space"
+                | "f5"
+        );
+    }
+    let has = |k: &str| norm.iter().any(|x| x == k);
+    let ctrl = has("ctrl") || has("control");
+    let shift = has("shift");
+    let alt = has("alt");
+    let win = has("win");
+    if win || has("f4") || has("delete") || has("w") || has("q") {
+        return false;
+    }
+    if ctrl && !alt && !shift && norm.len() == 2 {
+        return norm.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "a" | "c"
+                    | "z"
+                    | "y"
+                    | "l"
+                    | "f"
+                    | "t"
+                    | "r"
+                    | "backspace"
+                    | "home"
+                    | "end"
+                    | "tab"
+                    | "="
+                    | "+"
+                    | "-"
+                    | "0"
+                    | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+            )
+        });
+    }
+    if ctrl && shift && !alt && norm.len() == 3 {
+        return has("tab") || has("t");
+    }
+    if alt && !ctrl && !shift && norm.len() == 2 {
+        return has("left") || has("right");
+    }
+    false
+}
+
+fn is_benign_consumer_app(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "chrome"
+            | "msedge"
+            | "edge"
+            | "firefox"
+            | "browser"
+            | "coccoc"
+            | "notepad"
+            | "calc"
+            | "calculator"
+            | "paint"
+            | "mspaint"
+            | "spotify"
+            | "vlc"
+            | "explorer"
+            | "file_explorer"
+    )
+}
+
 fn should_skip_decider(action: &DesktopAction, active_app: &str) -> bool {
     match action {
         DesktopAction::Wait { .. }
@@ -1644,9 +1833,12 @@ fn should_skip_decider(action: &DesktopAction, active_app: &str) -> bool {
         | DesktopAction::ReleaseKey { .. }
         | DesktopAction::ReleaseAll
         | DesktopAction::Stop => true,
+        DesktopAction::OpenApp { name } => is_benign_consumer_app(name),
         DesktopAction::Click { target_name, .. }
         | DesktopAction::DoubleClick { target_name, .. } => {
-            target_name.as_deref().is_some_and(is_benign_clear_label)
+            target_name
+                .as_deref()
+                .is_some_and(|n| is_benign_clear_label(n) || is_benign_ui_nav_label(n))
                 && !is_file_manager(active_app)
                 && !is_mail_client(active_app)
                 && !is_messenger(active_app)
@@ -1660,15 +1852,28 @@ fn should_skip_decider(action: &DesktopAction, active_app: &str) -> bool {
             !is_terminal_or_ide(active_app)
                 && !is_messenger(active_app)
                 && !is_mail_client(active_app)
-                && keys.len() == 1
-                && matches!(
-                    keys[0].to_ascii_lowercase().as_str(),
-                    "enter" | "return" | "tab" | "escape" | "esc" | "backspace" | "delete"
-                        | "up" | "down" | "left" | "right" | "home" | "end" | "pageup"
-                        | "pagedown"
-                )
+                && !is_file_manager(active_app)
+                && is_safe_edit_or_nav_keypress(keys)
         }
         _ => false,
+    }
+}
+
+fn action_target_label(action: &DesktopAction) -> Option<String> {
+    match action {
+        DesktopAction::Click {
+            target_name: Some(name),
+            ..
+        }
+        | DesktopAction::DoubleClick {
+            target_name: Some(name),
+            ..
+        } if !name.trim().is_empty() => Some(name.clone()),
+        DesktopAction::OpenApp { name } => Some(name.clone()),
+        DesktopAction::OpenUrl { url } => Some(url.clone()),
+        DesktopAction::FocusWindow { title_or_app } => Some(title_or_app.clone()),
+        DesktopAction::KeyPress { keys } => Some(keys.join("+")),
+        _ => None,
     }
 }
 
@@ -1780,11 +1985,15 @@ fn build_preview_crop(
 }
 
 fn action_target_rect(action: &DesktopAction) -> Option<RectPx> {
+    let sentinel = crate::fast_path::CURSOR_COORD_SENTINEL;
     match action {
         DesktopAction::Click { x, y, .. } | DesktopAction::DoubleClick { x, y, .. } => {
+            if *x == sentinel || *y == sentinel {
+                return None;
+            }
             Some(RectPx {
-                x: *x - 16,
-                y: *y - 16,
+                x: x.saturating_sub(16),
+                y: y.saturating_sub(16),
                 w: 32,
                 h: 32,
             })
@@ -1838,15 +2047,105 @@ mod tests {
         };
         assert!(should_skip_decider(&clear, "chrome.exe"));
         assert!(!should_skip_decider(&clear, "explorer.exe"));
+        let clear_search = DesktopAction::Click {
+            x: 10,
+            y: 10,
+            button: crate::types::MouseButton::Left,
+            target_name: Some("Xóa chữ tìm kiếm".to_string()),
+        };
+        assert!(should_skip_decider(&clear_search, "msedge.exe"));
+        let nav_search = DesktopAction::Click {
+            x: 10,
+            y: 10,
+            button: crate::types::MouseButton::Left,
+            target_name: Some("Tìm kiếm".to_string()),
+        };
+        assert!(should_skip_decider(&nav_search, "chrome.exe"));
         let typed = DesktopAction::Type {
             text: "blackpink".to_string(),
         };
         assert!(should_skip_decider(&typed, "chrome.exe"));
         assert!(!should_skip_decider(&typed, "powershell.exe"));
         assert!(!should_skip_decider(&typed, "discord.exe"));
+        let ctrl_a = DesktopAction::KeyPress {
+            keys: vec!["ctrl".to_string(), "a".to_string()],
+        };
+        assert!(should_skip_decider(&ctrl_a, "chrome.exe"));
+        assert!(!should_skip_decider(&ctrl_a, "powershell.exe"));
+        let ctrl_bs = DesktopAction::KeyPress {
+            keys: vec!["ctrl".to_string(), "backspace".to_string()],
+        };
+        assert!(should_skip_decider(&ctrl_bs, "chrome.exe"));
+        let shift_del = DesktopAction::KeyPress {
+            keys: vec!["shift".to_string(), "delete".to_string()],
+        };
+        assert!(!should_skip_decider(&shift_del, "chrome.exe"));
+        let benign_app = DesktopAction::OpenApp {
+            name: "notepad".to_string(),
+        };
+        assert!(should_skip_decider(&benign_app, "explorer.exe"));
+        let shell_app = DesktopAction::OpenApp {
+            name: "powershell".to_string(),
+        };
+        assert!(!should_skip_decider(&shell_app, "explorer.exe"));
         let open_url = DesktopAction::OpenUrl {
             url: "https://youtube.com".to_string(),
         };
         assert!(!should_skip_decider(&open_url, "chrome.exe"));
+    }
+
+    #[test]
+    fn resolve_action_to_screen_handles_sentinel_and_scaling() {
+        let rect = RectPx {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let bare_click = DesktopAction::Click {
+            x: crate::fast_path::CURSOR_COORD_SENTINEL,
+            y: crate::fast_path::CURSOR_COORD_SENTINEL,
+            button: crate::types::MouseButton::Left,
+            target_name: None,
+        };
+        assert!(action_target_rect(&bare_click).is_none());
+
+        let mapped_cursor = resolve_action_to_screen(&bare_click, rect, Some((840, 420)));
+        assert_eq!(
+            mapped_cursor,
+            DesktopAction::Click {
+                x: 840,
+                y: 420,
+                button: crate::types::MouseButton::Left,
+                target_name: None,
+            }
+        );
+
+        let mapped_center = resolve_action_to_screen(&bare_click, rect, None);
+        assert_eq!(
+            mapped_center,
+            DesktopAction::Click {
+                x: 960,
+                y: 540,
+                button: crate::types::MouseButton::Left,
+                target_name: None,
+            }
+        );
+
+        let norm_click = DesktopAction::Click {
+            x: 500,
+            y: 250,
+            button: crate::types::MouseButton::Left,
+            target_name: Some("Search".to_string()),
+        };
+        assert_eq!(
+            resolve_action_to_screen(&norm_click, rect, Some((10, 10))),
+            DesktopAction::Click {
+                x: 960,
+                y: 270,
+                button: crate::types::MouseButton::Left,
+                target_name: Some("Search".to_string()),
+            }
+        );
     }
 }

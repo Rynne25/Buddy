@@ -280,14 +280,14 @@ impl ScreenCapture {
             return Err(BuddyError::Capture("WGC device unavailable".into()));
         };
         let key = -((display_index as isize) + 1);
-        if !self.streams.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.streams.entry(key) {
             let interop: IGraphicsCaptureItemInterop =
                 windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                     .map_err(cap_err("IGraphicsCaptureItemInterop"))?;
             // SAFETY: valid HMONITOR returned by EnumDisplayMonitors.
             let item: GraphicsCaptureItem =
                 unsafe { interop.CreateForMonitor(handle) }.map_err(cap_err("CreateForMonitor"))?;
-            self.streams.insert(key, Stream::open(d3d, item)?);
+            slot.insert(Stream::open(d3d, item)?);
         }
         let d3d = self.d3d.as_ref().expect("checked above");
         match self.streams.get_mut(&key).expect("inserted").latest(d3d) {

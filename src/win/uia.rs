@@ -536,30 +536,33 @@ fn walk_element(
     *next_id += 1;
 
     let mut children = Vec::new();
-    if !secret && depth < MAX_DEPTH && *count < MAX_NODES && Instant::now() < deadline {
-        if let Ok(arr) = unsafe { el.GetCachedChildren() } {
-            let len = unsafe { arr.Length() }.unwrap_or(0).max(0);
-            for i in 0..len {
-                if *count >= MAX_NODES || Instant::now() >= deadline {
-                    break;
-                }
-                if let Ok(child) = unsafe { arr.GetElement(i) } {
-                    let child_clip = if clamped.is_empty() {
-                        effective_clip
-                    } else {
-                        clamped
-                    };
-                    if let Some(child_node) = walk_element(
-                        &child,
-                        child_clip,
-                        secret,
-                        depth + 1,
-                        deadline,
-                        count,
-                        next_id,
-                    ) {
-                        children.push(child_node);
-                    }
+    if !secret
+        && depth < MAX_DEPTH
+        && *count < MAX_NODES
+        && Instant::now() < deadline
+        && let Ok(arr) = unsafe { el.GetCachedChildren() }
+    {
+        let len = unsafe { arr.Length() }.unwrap_or(0).max(0);
+        for i in 0..len {
+            if *count >= MAX_NODES || Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(child) = unsafe { arr.GetElement(i) } {
+                let child_clip = if clamped.is_empty() {
+                    effective_clip
+                } else {
+                    clamped
+                };
+                if let Some(child_node) = walk_element(
+                    &child,
+                    child_clip,
+                    secret,
+                    depth + 1,
+                    deadline,
+                    count,
+                    next_id,
+                ) {
+                    children.push(child_node);
                 }
             }
         }
@@ -642,17 +645,17 @@ fn find_live_element(
             if *count >= MAX_NODES || Instant::now() >= deadline {
                 break;
             }
-            if let Ok(child) = unsafe { arr.GetElement(i) } {
-                if let Some(found) = find_live_element(
+            if let Ok(child) = unsafe { arr.GetElement(i) }
+                && let Some(found) = find_live_element(
                     &child,
                     target,
                     secret,
                     depth + 1,
                     deadline,
                     count,
-                )? {
-                    return Ok(Some(found));
-                }
+                )?
+            {
+                return Ok(Some(found));
             }
         }
     }
