@@ -1,0 +1,9 @@
+/target/
+/logs/
+*.env
+.env.*
+secrets/
+*.pem
+*.key
+*.pfx
+*.log
