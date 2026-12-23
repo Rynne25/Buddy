@@ -4,6 +4,8 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tracing::warn;
+
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -538,10 +540,16 @@ impl CompLayer {
 
     fn end_draw(&self, gpu: &GpuStack) {
         unsafe {
-            let _ = gpu.d2d_ctx.EndDraw(None, None);
+            if let Err(err) = gpu.d2d_ctx.EndDraw(None, None) {
+                warn!(%err, "D2D EndDraw failed");
+            }
             gpu.d2d_ctx.SetTarget(None);
-            let _ = self.surface.EndDraw();
-            let _ = gpu.dcomp.Commit();
+            if let Err(err) = self.surface.EndDraw() {
+                warn!(%err, "DComp surface EndDraw failed");
+            }
+            if let Err(err) = gpu.dcomp.Commit() {
+                warn!(%err, "DComp Commit failed");
+            }
         }
     }
 }
@@ -1146,7 +1154,17 @@ impl OverlayApp {
             ("Smart", 50.0, BarAction::Smart, self.state.control_mode == ControlMode::Smart, false),
             ("Drive", 48.0, BarAction::Drive, self.state.control_mode == ControlMode::Drive, false),
             ("Guide", 48.0, BarAction::Guide, self.state.control_mode == ControlMode::Guide, false),
-            ("PTT", 44.0, BarAction::Ptt, self.state.orch_state == OrchestratorState::PttListening, false),
+            (
+                if self.state.orch_state == OrchestratorState::PttListening {
+                    "Rec"
+                } else {
+                    "PTT"
+                },
+                44.0,
+                BarAction::Ptt,
+                self.state.orch_state == OrchestratorState::PttListening,
+                false,
+            ),
             ("Live", 44.0, BarAction::Live, self.state.live_active, false),
             ("Stop", 46.0, BarAction::Stop, false, true),
             ("Cfg", 40.0, BarAction::Settings, false, false),

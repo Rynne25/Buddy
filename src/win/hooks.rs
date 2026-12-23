@@ -154,64 +154,92 @@ impl KillSwitch {
 #[derive(Debug, Default)]
 struct HotkeyTracker {
     ctrl_down: bool,
+    lctrl_down: bool,
+    rctrl_down: bool,
     shift_down: bool,
+    lshift_down: bool,
+    rshift_down: bool,
     space_down: bool,
     ptt_active: bool,
 }
 
 impl HotkeyTracker {
+    fn ctrl_held(&self) -> bool {
+        self.ctrl_down || self.lctrl_down || self.rctrl_down
+    }
+
+    fn shift_held(&self) -> bool {
+        self.shift_down || self.lshift_down || self.rshift_down
+    }
+
     fn on_event(&mut self, event: &HookEvent) -> Option<HotkeyEvent> {
         if event.tag == EVENT_TAG {
             return None;
         }
         match event.kind {
             HookEventKind::KeyDown { vk, .. } => {
-                if vk == VK_CONTROL.0 as u32
-                    || vk == VK_LCONTROL.0 as u32
-                    || vk == VK_RCONTROL.0 as u32
-                {
+                if vk == VK_CONTROL.0 as u32 {
                     self.ctrl_down = true;
                     return None;
                 }
-                if vk == VK_SHIFT.0 as u32
-                    || vk == VK_LSHIFT.0 as u32
-                    || vk == VK_RSHIFT.0 as u32
-                {
+                if vk == VK_LCONTROL.0 as u32 {
+                    self.lctrl_down = true;
+                    return None;
+                }
+                if vk == VK_RCONTROL.0 as u32 {
+                    self.rctrl_down = true;
+                    return None;
+                }
+                if vk == VK_SHIFT.0 as u32 {
                     self.shift_down = true;
+                    return None;
+                }
+                if vk == VK_LSHIFT.0 as u32 {
+                    self.lshift_down = true;
+                    return None;
+                }
+                if vk == VK_RSHIFT.0 as u32 {
+                    self.rshift_down = true;
                     return None;
                 }
                 if vk == VK_SPACE.0 as u32 && !self.space_down {
                     self.space_down = true;
-                    if self.ctrl_down && self.shift_down {
+                    if self.ctrl_held() && self.shift_held() {
                         return Some(HotkeyEvent::LiveToggle);
                     }
-                    if self.ctrl_down {
+                    if self.ctrl_held() {
                         self.ptt_active = true;
                         return Some(HotkeyEvent::PttDown);
                     }
                 }
             }
             HookEventKind::KeyUp { vk, .. } => {
-                if vk == VK_CONTROL.0 as u32
-                    || vk == VK_LCONTROL.0 as u32
-                    || vk == VK_RCONTROL.0 as u32
-                {
+                let mut ctrl_changed = false;
+                if vk == VK_CONTROL.0 as u32 {
                     self.ctrl_down = false;
-                    if self.ptt_active {
-                        self.ptt_active = false;
-                        return Some(HotkeyEvent::PttUp);
-                    }
-                } else if vk == VK_SHIFT.0 as u32
-                    || vk == VK_LSHIFT.0 as u32
-                    || vk == VK_RSHIFT.0 as u32
-                {
+                    ctrl_changed = true;
+                } else if vk == VK_LCONTROL.0 as u32 {
+                    self.lctrl_down = false;
+                    ctrl_changed = true;
+                } else if vk == VK_RCONTROL.0 as u32 {
+                    self.rctrl_down = false;
+                    ctrl_changed = true;
+                } else if vk == VK_SHIFT.0 as u32 {
                     self.shift_down = false;
+                } else if vk == VK_LSHIFT.0 as u32 {
+                    self.lshift_down = false;
+                } else if vk == VK_RSHIFT.0 as u32 {
+                    self.rshift_down = false;
                 } else if vk == VK_SPACE.0 as u32 {
                     self.space_down = false;
                     if self.ptt_active {
                         self.ptt_active = false;
                         return Some(HotkeyEvent::PttUp);
                     }
+                }
+                if ctrl_changed && self.ptt_active && !self.ctrl_held() {
+                    self.ptt_active = false;
+                    return Some(HotkeyEvent::PttUp);
                 }
             }
             _ => {}
@@ -622,5 +650,36 @@ mod tests {
         assert_eq!(tr.on_event(&key_up(0.7, 0, VK_SPACE.0 as u32)), None);
         assert_eq!(tr.on_event(&key_up(0.8, 0, VK_LSHIFT.0 as u32)), None);
         assert_eq!(tr.on_event(&key_up(0.9, 0, VK_LCONTROL.0 as u32)), None);
+    }
+
+    #[test]
+    fn hotkey_tracker_holds_ptt_when_one_ctrl_released() {
+        let mut tr = HotkeyTracker::default();
+        assert_eq!(tr.on_event(&key_down(0.0, 0, VK_LCONTROL.0 as u32)), None);
+        assert_eq!(tr.on_event(&key_down(0.1, 0, VK_RCONTROL.0 as u32)), None);
+        assert_eq!(
+            tr.on_event(&key_down(0.2, 0, VK_SPACE.0 as u32)),
+            Some(HotkeyEvent::PttDown)
+        );
+        // Releasing right Ctrl while left Ctrl stays held must not end PTT.
+        assert_eq!(tr.on_event(&key_up(0.3, 0, VK_RCONTROL.0 as u32)), None);
+        // Releasing left Ctrl ends PTT.
+        assert_eq!(
+            tr.on_event(&key_up(0.4, 0, VK_LCONTROL.0 as u32)),
+            Some(HotkeyEvent::PttUp)
+        );
+    }
+
+    #[test]
+    fn hotkey_tracker_tracks_left_and_right_shift_independently() {
+        let mut tr = HotkeyTracker::default();
+        assert_eq!(tr.on_event(&key_down(0.0, 0, VK_RCONTROL.0 as u32)), None);
+        assert_eq!(tr.on_event(&key_down(0.1, 0, VK_LSHIFT.0 as u32)), None);
+        assert_eq!(tr.on_event(&key_down(0.2, 0, VK_RSHIFT.0 as u32)), None);
+        assert_eq!(tr.on_event(&key_up(0.3, 0, VK_LSHIFT.0 as u32)), None);
+        assert_eq!(
+            tr.on_event(&key_down(0.4, 0, VK_SPACE.0 as u32)),
+            Some(HotkeyEvent::LiveToggle)
+        );
     }
 }

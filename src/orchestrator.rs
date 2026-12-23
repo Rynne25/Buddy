@@ -40,7 +40,10 @@ const MAX_PLAN_STEPS: usize = 12;
 const ANSWERED_CALLS_CAP: usize = 64;
 const POST_ALLOW_SETTLE_MS: u64 = 85;
 const PATCH_L1_THRESHOLD: u32 = 84;
-const PTT_RMS_SPEECH_THRESHOLD: f32 = 0.012;
+const PTT_RMS_SPEECH_THRESHOLD: f32 = 0.004;
+const PTT_CHANNEL_CAP: usize = 256;
+const PTT_STREAM_END_TIMEOUT: Duration = Duration::from_secs(5);
+const PTT_FINISH_TIMEOUT: Duration = Duration::from_secs(7);
 const FALLBACK_TTS_VOICE: &str = "Puck";
 
 /// Bounded FIFO deduplication ring for Live `toolCall` IDs (prevents replay clicks).
@@ -92,6 +95,7 @@ pub struct Orchestrator {
     pending_consent: Arc<std::sync::Mutex<Option<ReviewDecision>>>,
     cancel_flag: Arc<AtomicBool>,
     ptt_session: Option<PttHandle>,
+    pending_ptt: Option<PendingPtt>,
     live_session: Option<LiveHandle>,
     last_frame: Option<ScreenFrame>,
     last_live_speech_at: Instant,
@@ -105,6 +109,12 @@ struct PttHandle {
     result_rx: tokio::sync::oneshot::Receiver<Result<String>>,
     stop_flag: Arc<AtomicBool>,
     forward_task: tokio::task::JoinHandle<()>,
+}
+
+struct PendingPtt {
+    result_rx: tokio::sync::oneshot::Receiver<Result<String>>,
+    forward_task: tokio::task::JoinHandle<()>,
+    deadline: Instant,
 }
 
 struct LiveHandle {
@@ -148,7 +158,7 @@ impl Orchestrator {
         overlay.set_state(
             OrchestratorState::Idle,
             if fxsound_active {
-                "Idle (FxSound echo guard on)"
+                "Idle (FxSound)"
             } else {
                 "Idle"
             },
@@ -220,6 +230,7 @@ impl Orchestrator {
             pending_consent: Arc::new(std::sync::Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             ptt_session: None,
+            pending_ptt: None,
             live_session: None,
             last_frame: None,
             last_live_speech_at: Instant::now(),
@@ -272,6 +283,7 @@ impl Orchestrator {
             match hk {
                 HotkeyEvent::PttDown => {
                     if self.live_session.is_none()
+                        && self.pending_ptt.is_none()
                         && let Err(err) = self.start_ptt().await
                     {
                         warn!(%err, "failed to start PTT");
@@ -280,7 +292,7 @@ impl Orchestrator {
                 }
                 HotkeyEvent::PttUp => {
                     if self.ptt_session.is_some() {
-                        self.finish_ptt().await;
+                        self.begin_finish_ptt();
                     }
                 }
                 HotkeyEvent::LiveToggle => {
@@ -311,13 +323,19 @@ impl Orchestrator {
                 }
                 UiCommand::StartPtt => {
                     if self.ptt_session.is_some() {
-                        self.finish_ptt().await;
-                    } else if let Err(err) = self.start_ptt().await {
+                        self.begin_finish_ptt();
+                    } else if self.live_session.is_none()
+                        && self.pending_ptt.is_none()
+                        && let Err(err) = self.start_ptt().await
+                    {
                         self.set_state(OrchestratorState::Idle, format!("Mic err: {err}"));
                     }
                 }
                 UiCommand::StopAll => {
                     self.emergency_stop("ui_stop_button").await;
+                    // Drain any queued UI clicks behind Stop so stale StartPtt cannot re-arm mic.
+                    while self.ui_rx.try_recv().is_ok() {}
+                    return;
                 }
                 UiCommand::OpenSettings => {
                     self.overlay.open_settings();
@@ -376,15 +394,16 @@ impl Orchestrator {
             }
         }
 
-        // 4. Check PTT completion if active.
+        // 4. Check active/pending PTT completion without blocking the event loop.
         let ptt_done = self
             .ptt_session
             .as_ref()
             .map(|p| p.forward_task.is_finished())
             .unwrap_or(false);
         if ptt_done {
-            self.finish_ptt().await;
+            self.begin_finish_ptt();
         }
+        self.poll_pending_ptt().await;
 
         // 5. Drain active Live session events + idle timeout (and revert Free preset on idle).
         if self.live_session.is_some() {
@@ -412,11 +431,7 @@ impl Orchestrator {
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.release_all_held();
         self.approvals.invalidate_all();
-        if let Some(p) = self.ptt_session.take() {
-            p.stop_flag.store(true, Ordering::SeqCst);
-            p.forward_task.abort();
-            drop(p.capture);
-        }
+        self.abort_ptt();
         self.stop_live().await;
         if let Some(player) = &self.audio_player {
             player.cut();
@@ -1141,16 +1156,26 @@ impl Orchestrator {
         None
     }
 
+    fn abort_ptt(&mut self) {
+        if let Some(p) = self.ptt_session.take() {
+            p.stop_flag.store(true, Ordering::SeqCst);
+            p.forward_task.abort();
+            drop(p.capture);
+        }
+        if let Some(pending) = self.pending_ptt.take() {
+            pending.forward_task.abort();
+        }
+    }
+
     async fn start_ptt(&mut self) -> Result<()> {
-        if self.ptt_session.is_some() {
+        if self.ptt_session.is_some() || self.pending_ptt.is_some() {
             return Ok(());
         }
-        self.set_state(OrchestratorState::PttListening, "Listening (Ctrl+Space)...");
+        self.set_state(OrchestratorState::PttListening, "Listening...");
         let (capture, pcm_rx) =
             AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
-        let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+        let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_fwd = Arc::clone(&stop_flag);
         let live_client = self.live_client.clone();
         let model = self.config.model_transcribe.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -1167,8 +1192,9 @@ impl Orchestrator {
 
             let mut transcript = String::new();
             let mut spoke = false;
+            let mut chunks_sent: usize = 0;
             let mut rx_closed = false;
-            let mut stream_end_sent = false;
+            let mut stream_end_deadline: Option<Instant> = None;
             loop {
                 tokio::select! {
                     maybe_chunk = async_pcm_rx.recv(), if !rx_closed => {
@@ -1177,6 +1203,7 @@ impl Orchestrator {
                                 if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
                                     spoke = true;
                                 }
+                                chunks_sent += 1;
                                 if let Err(err) = session.send_audio_pcm16(&chunk, 16_000).await {
                                     let _ = result_tx.send(Err(err));
                                     return;
@@ -1184,10 +1211,15 @@ impl Orchestrator {
                             }
                             None => {
                                 rx_closed = true;
-                                if !stream_end_sent {
-                                    stream_end_sent = true;
-                                    let _ = session.send_audio_stream_end().await;
+                                if !should_wait_for_stt_end(chunks_sent, spoke) {
+                                    // AIStudio2API transcribe WS produces no reply on empty/silent streams.
+                                    break;
                                 }
+                                if let Err(err) = session.send_audio_stream_end().await {
+                                    let _ = result_tx.send(Err(err));
+                                    return;
+                                }
+                                stream_end_deadline = Some(Instant::now() + PTT_STREAM_END_TIMEOUT);
                             }
                         }
                     }
@@ -1214,16 +1246,30 @@ impl Orchestrator {
                             _ => {}
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(25)), if !stream_end_sent => {
-                        if stop_fwd.load(Ordering::SeqCst) {
-                            stream_end_sent = true;
-                            let _ = session.send_audio_stream_end().await;
+                    _ = async {
+                        if let Some(deadline) = stream_end_deadline {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        } else {
+                            std::future::pending::<()>().await;
                         }
+                    }, if stream_end_deadline.is_some() => {
+                        debug!(
+                            chunks_sent,
+                            spoke,
+                            has_transcript = !transcript.trim().is_empty(),
+                            "PTT stream_end wait timed out"
+                        );
+                        break;
                     }
                 }
             }
             let _ = session.close().await;
-            let _ = result_tx.send(Ok(if spoke { transcript } else { String::new() }));
+            let out = if spoke && !transcript.trim().is_empty() {
+                transcript
+            } else {
+                String::new()
+            };
+            let _ = result_tx.send(Ok(out));
         });
 
         let stop_pump = Arc::clone(&stop_flag);
@@ -1255,7 +1301,7 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn finish_ptt(&mut self) {
+    fn begin_finish_ptt(&mut self) {
         let Some(p) = self.ptt_session.take() else {
             return;
         };
@@ -1263,16 +1309,39 @@ impl Orchestrator {
         drop(p.capture);
         drop(p.pcm_tx);
         self.set_state(OrchestratorState::Planning, "Transcribing...");
-        match tokio::time::timeout(Duration::from_secs(12), p.result_rx).await {
-            Ok(Ok(Ok(text))) if !text.trim().is_empty() => {
+        self.pending_ptt = Some(PendingPtt {
+            result_rx: p.result_rx,
+            forward_task: p.forward_task,
+            deadline: Instant::now() + PTT_FINISH_TIMEOUT,
+        });
+    }
+
+    async fn poll_pending_ptt(&mut self) {
+        let Some(mut pending) = self.pending_ptt.take() else {
+            return;
+        };
+        match pending.result_rx.try_recv() {
+            Ok(Ok(text)) if !text.trim().is_empty() => {
                 self.handle_user_utterance(text, Origin::Owner).await;
             }
-            Ok(Ok(Err(err))) => {
+            Ok(Ok(_)) => {
+                self.set_state(OrchestratorState::Idle, "No speech");
+            }
+            Ok(Err(err)) => {
                 warn!(%err, "PTT transcription failed");
                 self.set_state(OrchestratorState::Idle, format!("STT err: {err}"));
             }
-            _ => {
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.set_state(OrchestratorState::Idle, "Idle");
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                if Instant::now() >= pending.deadline {
+                    warn!("PTT transcription timed out");
+                    pending.forward_task.abort();
+                    self.set_state(OrchestratorState::Idle, "STT timeout");
+                } else {
+                    self.pending_ptt = Some(pending);
+                }
             }
         }
     }
@@ -1290,9 +1359,8 @@ impl Orchestrator {
     }
 
     async fn start_live(&mut self) -> Result<()> {
+        self.abort_ptt();
         self.set_state(OrchestratorState::LiveActive, "Connecting Live...");
-        let (capture, pcm_rx) =
-            AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
 
         let mut cfg = LiveConfig::live(self.config.model_live.clone());
         cfg.system_instruction = Some(system_prompt_bilingual(
@@ -1302,6 +1370,8 @@ impl Orchestrator {
         cfg.tools = Some(desktop_tool_declarations());
 
         let session = self.live_client.connect(cfg).await?;
+        let (capture, pcm_rx) =
+            AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<LiveOutCmd>(64);
         let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
@@ -1318,13 +1388,22 @@ impl Orchestrator {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             LiveOutCmd::Frame(jpeg) => {
-                                let _ = session.send_frame(&jpeg).await;
+                                if let Err(err) = session.send_frame(&jpeg).await {
+                                    warn!(%err, "live send_frame failed");
+                                }
                             }
                             LiveOutCmd::ToolResponseWithFrame { id, name, response, jpeg } => {
-                                let _ = session.send_tool_response_with_frame(&id, &name, response, &jpeg).await;
+                                if let Err(err) = session
+                                    .send_tool_response_with_frame(&id, &name, response, &jpeg)
+                                    .await
+                                {
+                                    warn!(%err, call_id = %id, tool = %name, "live tool response with frame failed");
+                                }
                             }
                             LiveOutCmd::ToolResponse { id, name, response } => {
-                                let _ = session.send_tool_response(&id, &name, response).await;
+                                if let Err(err) = session.send_tool_response(&id, &name, response).await {
+                                    warn!(%err, call_id = %id, tool = %name, "live tool response failed");
+                                }
                             }
                             LiveOutCmd::Close => {
                                 let _ = session.close().await;
@@ -1678,6 +1757,10 @@ fn action_target_rect(action: &DesktopAction) -> Option<RectPx> {
     }
 }
 
+fn should_wait_for_stt_end(chunks_sent: usize, spoke: bool) -> bool {
+    chunks_sent > 0 && spoke
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1693,5 +1776,13 @@ mod tests {
         ring.insert("id-64");
         assert!(!ring.contains("id-0"));
         assert!(ring.contains("id-64"));
+    }
+
+    #[test]
+    fn stt_end_wait_skips_empty_or_silent_streams() {
+        assert!(!should_wait_for_stt_end(0, false));
+        assert!(!should_wait_for_stt_end(0, true));
+        assert!(!should_wait_for_stt_end(12, false));
+        assert!(should_wait_for_stt_end(12, true));
     }
 }

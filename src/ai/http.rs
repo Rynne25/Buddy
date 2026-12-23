@@ -664,7 +664,7 @@ impl AiHttpClient {
         Err(last_err.unwrap_or_else(|| BuddyError::Ai("no decision models configured".into())))
     }
 
-    /// Calls `POST /v1/audio/speech` (`response_format: "wav"`) and returns mono PCM16 samples.
+    /// Calls `POST /v1/audio/speech` (`response_format: "pcm"`) and returns mono PCM16 samples.
     pub async fn synthesize_speech(&self, text: &str, voice: Option<&str>) -> Result<SpeechAudio> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -675,7 +675,7 @@ impl AiHttpClient {
             "model": self.model_tts,
             "input": trimmed,
             "voice": voice.unwrap_or(DEFAULT_TTS_VOICE),
-            "response_format": "wav",
+            "response_format": "pcm",
         });
 
         let resp = self
@@ -1524,7 +1524,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn synthesize_speech_decodes_wav_response() {
+    async fn synthesize_speech_requests_pcm_and_decodes_l16_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut pcm_bytes = Vec::new();
+        for sample in [10i16, -20, 300] {
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (line, _, body) = read_http_request(&mut stream).await;
+            assert!(line.starts_with("POST /v1/audio/speech "));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["model"], "gemini-3.8-flash-tts");
+            assert_eq!(parsed["response_format"], "pcm");
+            write_http_response(&mut stream, "200 OK", "audio/l16", &pcm_bytes).await;
+        });
+
+        let client = AiHttpClient::from_config(&test_config(format!("http://{addr}"))).unwrap();
+        let audio = client.synthesize_speech("Xin chào Buddy", None).await.unwrap();
+        assert_eq!(audio.sample_rate, 24_000);
+        assert_eq!(audio.pcm16, vec![10, -20, 300]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn synthesize_speech_falls_back_to_wav_riff_payload() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let wav = make_wav_pcm16(24_000, 1, &[10, -20, 300]);
@@ -1534,8 +1559,7 @@ mod tests {
             let (line, _, body) = read_http_request(&mut stream).await;
             assert!(line.starts_with("POST /v1/audio/speech "));
             let parsed: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(parsed["model"], "gemini-3.8-flash-tts");
-            assert_eq!(parsed["response_format"], "wav");
+            assert_eq!(parsed["response_format"], "pcm");
             write_http_response(&mut stream, "200 OK", "audio/wav", &wav_srv).await;
         });
 
