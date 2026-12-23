@@ -17,7 +17,8 @@ use crate::config::{audit_log_path, load_config, save_config};
 use crate::fast_path::{FastCommand, FastPathContext, parse as parse_fast_path};
 use crate::safety::{
     ApprovalStore, DEFAULT_REVIEW_TIMEOUT_MS, HeldTracker, SafetyGate, classify_risk,
-    escape_visible, run_ps_cmdlet,
+    escape_visible, is_benign_clear_label, is_file_manager, is_mail_client, is_messenger,
+    is_terminal_or_ide, run_ps_cmdlet,
 };
 use crate::types::{
     AxNode, BuddyConfig, BuddyError, DesktopAction, OrchestratorState, Origin, RectPx, Result,
@@ -721,10 +722,7 @@ impl Orchestrator {
 
         let mut decider_risk = None;
         if origin == Origin::Model
-            && !matches!(
-                action,
-                DesktopAction::Wait { .. } | DesktopAction::Screenshot
-            )
+            && !should_skip_decider(&action, &active_app)
             && let Some(summary) = action_text_summary(&action)
             && classify_risk(&summary) == RiskCategory::None
         {
@@ -1157,6 +1155,7 @@ impl Orchestrator {
     }
 
     fn abort_ptt(&mut self) {
+        self.overlay.set_mic_level_source(None);
         if let Some(p) = self.ptt_session.take() {
             p.stop_flag.store(true, Ordering::SeqCst);
             p.forward_task.abort();
@@ -1174,6 +1173,7 @@ impl Orchestrator {
         self.set_state(OrchestratorState::PttListening, "Listening...");
         let (capture, pcm_rx) =
             AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
+        self.overlay.set_mic_level_source(Some(capture.mic_level_handle()));
         let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let live_client = self.live_client.clone();
@@ -1305,6 +1305,7 @@ impl Orchestrator {
         let Some(p) = self.ptt_session.take() else {
             return;
         };
+        self.overlay.set_mic_level_source(None);
         p.stop_flag.store(true, Ordering::SeqCst);
         drop(p.capture);
         drop(p.pcm_tx);
@@ -1441,6 +1442,7 @@ impl Orchestrator {
             .ok();
 
         self.last_live_speech_at = Instant::now();
+        self.overlay.set_mic_level_source(Some(capture.mic_level_handle()));
         self.live_session = Some(LiveHandle {
             capture,
             event_rx,
@@ -1455,6 +1457,7 @@ impl Orchestrator {
 
     async fn stop_live(&mut self) {
         if let Some(mut live) = self.live_session.take() {
+            self.overlay.set_mic_level_source(None);
             let _ = live.cmd_tx.send(LiveOutCmd::Close).await;
             drop(live.capture);
             // Allow graceful WS close frame before force-aborting.
@@ -1630,6 +1633,45 @@ impl Orchestrator {
     }
 }
 
+fn should_skip_decider(action: &DesktopAction, active_app: &str) -> bool {
+    match action {
+        DesktopAction::Wait { .. }
+        | DesktopAction::Screenshot
+        | DesktopAction::Scroll { .. }
+        | DesktopAction::Move { .. }
+        | DesktopAction::Mark { .. }
+        | DesktopAction::FocusWindow { .. }
+        | DesktopAction::ReleaseKey { .. }
+        | DesktopAction::ReleaseAll
+        | DesktopAction::Stop => true,
+        DesktopAction::Click { target_name, .. }
+        | DesktopAction::DoubleClick { target_name, .. } => {
+            target_name.as_deref().is_some_and(is_benign_clear_label)
+                && !is_file_manager(active_app)
+                && !is_mail_client(active_app)
+                && !is_messenger(active_app)
+        }
+        DesktopAction::Type { .. } => {
+            !is_terminal_or_ide(active_app)
+                && !is_messenger(active_app)
+                && !is_mail_client(active_app)
+        }
+        DesktopAction::KeyPress { keys } => {
+            !is_terminal_or_ide(active_app)
+                && !is_messenger(active_app)
+                && !is_mail_client(active_app)
+                && keys.len() == 1
+                && matches!(
+                    keys[0].to_ascii_lowercase().as_str(),
+                    "enter" | "return" | "tab" | "escape" | "esc" | "backspace" | "delete"
+                        | "up" | "down" | "left" | "right" | "home" | "end" | "pageup"
+                        | "pagedown"
+                )
+        }
+        _ => false,
+    }
+}
+
 fn action_text_summary(action: &DesktopAction) -> Option<String> {
     match action {
         DesktopAction::Type { text } => Some(text.clone()),
@@ -1784,5 +1826,27 @@ mod tests {
         assert!(!should_wait_for_stt_end(0, true));
         assert!(!should_wait_for_stt_end(12, false));
         assert!(should_wait_for_stt_end(12, true));
+    }
+
+    #[test]
+    fn should_skip_decider_covers_routine_browser_actions_only() {
+        let clear = DesktopAction::Click {
+            x: 10,
+            y: 10,
+            button: crate::types::MouseButton::Left,
+            target_name: Some("Xóa".to_string()),
+        };
+        assert!(should_skip_decider(&clear, "chrome.exe"));
+        assert!(!should_skip_decider(&clear, "explorer.exe"));
+        let typed = DesktopAction::Type {
+            text: "blackpink".to_string(),
+        };
+        assert!(should_skip_decider(&typed, "chrome.exe"));
+        assert!(!should_skip_decider(&typed, "powershell.exe"));
+        assert!(!should_skip_decider(&typed, "discord.exe"));
+        let open_url = DesktopAction::OpenUrl {
+            url: "https://youtube.com".to_string(),
+        };
+        assert!(!should_skip_decider(&open_url, "chrome.exe"));
     }
 }

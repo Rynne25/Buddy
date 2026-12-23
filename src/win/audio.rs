@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -339,10 +339,10 @@ fn open_endpoint(
                 let Ok(dev) = (unsafe { collection.Item(i) }) else {
                     continue;
                 };
-                if let Some(name) = device_friendly_name(&dev) {
-                    if name.to_ascii_lowercase().contains(&needle) {
-                        return Ok((dev, name));
-                    }
+                if let Some(name) = device_friendly_name(&dev)
+                    && name.to_ascii_lowercase().contains(&needle)
+                {
+                    return Ok((dev, name));
                 }
             }
         }
@@ -424,6 +424,7 @@ pub struct AudioCapture {
     stop: Arc<AtomicBool>,
     wake: Arc<OwnedHandle>,
     soft_mute: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
     echo_guard: Arc<Mutex<EchoGuard>>,
     effects: AudioEffectsReport,
     device_name: String,
@@ -437,6 +438,7 @@ impl AudioCapture {
     ) -> Result<(Self, mpsc::Receiver<Vec<i16>>)> {
         let stop = Arc::new(AtomicBool::new(false));
         let soft_mute = Arc::new(AtomicBool::new(false));
+        let mic_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let echo_guard = Arc::new(Mutex::new(EchoGuard::new(fxsound_active)));
         let wake = Arc::new(create_auto_reset_event()?);
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<i16>>(CAPTURE_CHANNEL_CAP);
@@ -445,6 +447,7 @@ impl AudioCapture {
         let stop_t = Arc::clone(&stop);
         let wake_t = Arc::clone(&wake);
         let soft_mute_t = Arc::clone(&soft_mute);
+        let mic_level_t = Arc::clone(&mic_level);
         let echo_t = Arc::clone(&echo_guard);
 
         let thread = thread::Builder::new()
@@ -455,6 +458,7 @@ impl AudioCapture {
                     stop_t,
                     wake_t,
                     soft_mute_t,
+                    mic_level_t,
                     echo_t,
                     chunk_tx,
                     ready_tx,
@@ -471,6 +475,7 @@ impl AudioCapture {
                 stop,
                 wake,
                 soft_mute,
+                mic_level,
                 echo_guard,
                 effects,
                 device_name,
@@ -490,6 +495,10 @@ impl AudioCapture {
 
     pub fn soft_mute_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.soft_mute)
+    }
+
+    pub fn mic_level_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.mic_level)
     }
 
     pub fn set_soft_mute(&self, muted: bool) {
@@ -533,6 +542,7 @@ fn run_capture_thread(
     stop: Arc<AtomicBool>,
     wake: Arc<OwnedHandle>,
     soft_mute: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
     echo_guard: Arc<Mutex<EchoGuard>>,
     chunk_tx: mpsc::SyncSender<Vec<i16>>,
     ready_tx: mpsc::Sender<Result<(String, AudioEffectsReport)>>,
@@ -635,8 +645,11 @@ fn run_capture_thread(
                         .map(|g| g.should_drop_mic_frame(Instant::now()))
                         .unwrap_or(false);
                 if !muted {
+                    mic_level.store(rms_energy(&chunk).to_bits(), Ordering::Release);
                     // Non-blocking drop keeps the real-time capture thread responsive.
                     let _ = chunk_tx.try_send(chunk);
+                } else {
+                    mic_level.store(0.0f32.to_bits(), Ordering::Release);
                 }
             }
         }
@@ -702,6 +715,9 @@ impl AudioPlayer {
         let (lock, cv) = &*self.state;
         if let Ok(mut q) = lock.lock() {
             q.samples.extend(converted);
+            // Flip playing synchronously before waking the render thread so callers
+            // checking is_playing() cannot lift echo suppression during WASAPI spin-up.
+            self.playing.store(true, Ordering::Release);
             cv.notify_one();
         }
     }
@@ -903,15 +919,19 @@ fn run_render_thread(state: Arc<(Mutex<PlayerQueue>, Condvar)>, playing: Arc<Ato
             }
             let _ = unsafe { stream.render.ReleaseBuffer(avail as u32, 0) };
         }
+        let has_more = !q.samples.is_empty();
         drop(q);
 
-        if wrote_nonzero {
+        if wrote_nonzero || has_more {
             last_audio = Instant::now();
             playing.store(true, Ordering::Release);
         } else {
-            playing.store(false, Ordering::Release);
+            if padding == 0 {
+                playing.store(false, Ordering::Release);
+            }
             if last_audio.elapsed() >= idle_limit {
                 active = None;
+                playing.store(false, Ordering::Release);
             }
         }
     }

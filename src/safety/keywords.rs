@@ -118,6 +118,7 @@ fn word_re(pattern: &str) -> Regex {
 struct RiskPatterns {
     harmless_exact: Regex,
     backout_exact: Regex,
+    clear_input_exact: Regex,
     shell_destructive: Regex,
     money_nfc: Regex,
     money_folded: Regex,
@@ -140,6 +141,10 @@ static PATTERNS: LazyLock<RiskPatterns> = LazyLock::new(|| RiskPatterns {
         r"(?i)^(?:cancel|no|not now|don't.*|keep.*|close|back|dismiss|never mind|hủy|huỷ|không|để sau|giữ lại|đóng|quay lại|bỏ qua|thôi|huy|khong|de sau|giu lai|dong|quay lai|bo qua|thoi)$",
     )
     .expect("backout regex"),
+    clear_input_exact: Regex::new(
+        r"(?i)^(?:clear|clear (?:search|query|text|input|field|box|filter)|erase|xóa|xoá|xoa|xóa (?:chữ|chu|ô|o|ô tìm kiếm|o tim kiem|tìm kiếm|tim kiem|từ khóa|tu khoa|nội dung|noi dung|thanh tìm kiếm|thanh tim kiem)|xoá (?:chữ|ô|ô tìm kiếm|tìm kiếm|từ khóa|nội dung|thanh tìm kiếm)|nút xóa|nut xoa|nút xoá)$",
+    )
+    .expect("clear input regex"),
     shell_destructive: word_re(
         r"rm\s+-[a-z]*(?:rf|fr)|format-volume|clear-disk|initialize-disk|remove-partition|remove-volume|diskpart|bcdedit|cipher\s+/w|vssadmin[^\n]*delete|deltree|drop\s+table|set-mppreference|add-mppreference|invoke-expression|iex|encodedcommand|sudo|:\(\)\s*\{|mkfs|dd\s+if=\S+|shutdown\s+[/\-][a-z0-9]+|stop-computer|restart-computer",
     ),
@@ -208,6 +213,15 @@ pub fn classify_risk(text: &str) -> RiskCategory {
     }
 
     RiskCategory::None
+}
+
+/// Returns true for unambiguous single-field clear labels (e.g. search box clear button `"Xóa"`, `"Clear search"`).
+pub fn is_benign_clear_label(text: &str) -> bool {
+    let (nfc, folded) = normalize_vi_en_pair(text);
+    if nfc.is_empty() && folded.is_empty() {
+        return false;
+    }
+    PATTERNS.clear_input_exact.is_match(&nfc) || PATTERNS.clear_input_exact.is_match(&folded)
 }
 
 /// Numeric severity rank for monotonic escalation (higher = stricter).

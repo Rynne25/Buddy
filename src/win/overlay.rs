@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Gdi::{
@@ -192,8 +196,8 @@ const ANIM_TIMER_ID: usize = 1;
 const ANIM_INTERVAL_MS: u32 = 16;
 const PULSE_DURATION: Duration = Duration::from_millis(320);
 
-const BAR_W_DIP: f32 = 540.0;
-const BAR_H_DIP: f32 = 42.0;
+const BAR_W_DIP: f32 = 592.0;
+const BAR_H_DIP: f32 = 44.0;
 
 // Settings dialog control IDs.
 const SET_PRESET: usize = 2001;
@@ -208,10 +212,12 @@ const SET_FX_WARN: usize = 2009;
 const SET_SAVE: usize = 2010;
 const SET_CLOSE: usize = 2011;
 
-const SET_BG_COLOR: u32 = 0x0020_1814;
-const SET_PANEL_COLOR: u32 = 0x0030_251E;
-const SET_TEXT_COLOR: u32 = 0x00F6_EEE8;
-const SET_AMBER_COLOR: u32 = 0x000B_9EF5;
+// Deep-navy palette aligned with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
+const SET_BG_COLOR: u32 = 0x003A_1C10; // #101c3a
+const SET_PANEL_COLOR: u32 = 0x002C_1004; // #04102c
+const SET_BORDER_COLOR: u32 = 0x005F_3622; // #22365f
+const SET_TEXT_COLOR: u32 = 0x00FF_FFFF; // #ffffff
+const SET_AMBER_COLOR: u32 = 0x0061_C8FF; // #ffc861
 
 /// User actions emitted from the floating command bar and Settings window.
 #[derive(Debug, Clone)]
@@ -242,6 +248,9 @@ pub struct OverlayState {
     pub config: BuddyConfig,
     pub mic_devices: Vec<AudioDeviceInfo>,
     pub speaker_devices: Vec<AudioDeviceInfo>,
+    pub hovered_bar_btn: Option<usize>,
+    pub mic_level_src: Option<Arc<AtomicU32>>,
+    pub wave_phase: f32,
 }
 
 impl Default for OverlayState {
@@ -261,6 +270,9 @@ impl Default for OverlayState {
             config: BuddyConfig::default(),
             mic_devices: Vec::new(),
             speaker_devices: Vec::new(),
+            hovered_bar_btn: None,
+            mic_level_src: None,
+            wave_phase: 0.0,
         }
     }
 }
@@ -274,6 +286,7 @@ enum OverlayMsg {
     PulseClick(f32, f32),
     SetConfig(BuddyConfig),
     SetAudioDevices(Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>),
+    SetMicLevelSource(Option<Arc<AtomicU32>>),
     OpenSettings,
     ClearVisuals,
 }
@@ -344,6 +357,10 @@ impl OverlayHandle {
         speakers: Vec<AudioDeviceInfo>,
     ) {
         self.send(OverlayMsg::SetAudioDevices(mics, speakers));
+    }
+
+    pub fn set_mic_level_source(&self, level: Option<Arc<AtomicU32>>) {
+        self.send(OverlayMsg::SetMicLevelSource(level));
     }
 
     pub fn open_settings(&self) {
@@ -802,11 +819,13 @@ fn build_overlay_app(
         );
     }
 
-    let mut state = OverlayState::default();
-    state.control_mode = initial_config.control_mode;
-    state.voice_mode = initial_config.voice_mode;
-    state.safety_preset = initial_config.safety_preset;
-    state.config = initial_config;
+    let state = OverlayState {
+        control_mode: initial_config.control_mode,
+        voice_mode: initial_config.voice_mode,
+        safety_preset: initial_config.safety_preset,
+        config: initial_config,
+        ..OverlayState::default()
+    };
 
     Ok(Box::new(OverlayApp {
         state,
@@ -836,6 +855,14 @@ impl OverlayApp {
                     self.state.orch_state = orch;
                     self.state.status_text = text;
                     need_bar = true;
+                    if matches!(
+                        orch,
+                        OrchestratorState::PttListening
+                            | OrchestratorState::LiveActive
+                            | OrchestratorState::Planning
+                    ) {
+                        self.ensure_anim_timer();
+                    }
                 }
                 OverlayMsg::SetMode(mode) => {
                     self.state.control_mode = mode;
@@ -881,6 +908,13 @@ impl OverlayApp {
                     self.state.speaker_devices = speakers;
                     self.sync_settings_controls();
                 }
+                OverlayMsg::SetMicLevelSource(src) => {
+                    self.state.mic_level_src = src;
+                    if self.state.mic_level_src.is_some() {
+                        self.ensure_anim_timer();
+                    }
+                    need_bar = true;
+                }
                 OverlayMsg::OpenSettings => {
                     self.open_or_show_settings();
                 }
@@ -916,12 +950,14 @@ impl OverlayApp {
 
     fn tick_animation(&mut self) {
         let mut keep_going = false;
+        let mut redraw_overlay = false;
         if let (Some((tx, ty)), Some((cx, cy))) = (self.state.cursor_pos, self.cursor_current) {
             let dx = tx - cx;
             let dy = ty - cy;
             if dx.abs() > 0.5 || dy.abs() > 0.5 {
                 self.cursor_current = Some((cx + dx * 0.35, cy + dy * 0.35));
                 keep_going = true;
+                redraw_overlay = true;
             } else {
                 self.cursor_current = Some((tx, ty));
             }
@@ -929,11 +965,26 @@ impl OverlayApp {
         if let Some((_, _, started)) = self.state.pulse_origin {
             if started.elapsed() < PULSE_DURATION {
                 keep_going = true;
+                redraw_overlay = true;
             } else {
                 self.state.pulse_origin = None;
+                redraw_overlay = true;
             }
         }
-        self.render_overlay();
+        let bar_anim = matches!(
+            self.state.orch_state,
+            OrchestratorState::PttListening
+                | OrchestratorState::LiveActive
+                | OrchestratorState::Planning
+        ) || self.state.mic_level_src.is_some();
+        if bar_anim {
+            self.state.wave_phase += 0.14;
+            self.render_bar();
+            keep_going = true;
+        }
+        if redraw_overlay {
+            self.render_overlay();
+        }
         if !keep_going {
             self.stop_anim_timer();
         }
@@ -1078,14 +1129,32 @@ impl OverlayApp {
         let ctx = &self.gpu.d2d_ctx;
 
         // Alpha >= 2/255 hit surface across full bar bounds ensures reliable DWM click routing.
-        let (Ok(hit_bg), Ok(pill_bg), Ok(border), Ok(fg), Ok(muted), Ok(active_bg), Ok(stop_bg)) = (
+        let (
+            Ok(hit_bg),
+            Ok(pill_bg),
+            Ok(pill_inner),
+            Ok(border),
+            Ok(fg),
+            Ok(fg_dim),
+            Ok(muted),
+            Ok(hover_bg),
+            Ok(active_bg),
+            Ok(stop_bg),
+            Ok(stop_hover),
+            Ok(ice),
+        ) = (
             self.gpu.brush(1.0, 1.0, 1.0, 2.0 / 255.0),
-            self.gpu.brush(0.08, 0.10, 0.14, 0.93),
-            self.gpu.brush(0.28, 0.34, 0.44, 0.65),
-            self.gpu.brush(0.93, 0.96, 0.99, 1.0),
-            self.gpu.brush(0.15, 0.19, 0.26, 0.95),
-            self.gpu.brush(0.23, 0.51, 0.96, 0.92),
-            self.gpu.brush(0.75, 0.18, 0.22, 0.90),
+            self.gpu.brush(0.063, 0.110, 0.227, 0.96), // #101c3a surface-bottom
+            self.gpu.brush(0.133, 0.212, 0.373, 0.42), // #22365f surface-top sheen
+            self.gpu.brush(1.0, 1.0, 1.0, 0.16),       // translucent glass border
+            self.gpu.brush(1.0, 1.0, 1.0, 0.98),       // #ffffff
+            self.gpu.brush(0.827, 0.890, 0.980, 0.82), // #d3e3fa text-2
+            self.gpu.brush(1.0, 1.0, 1.0, 0.10),       // #ffffff1a fill
+            self.gpu.brush(1.0, 1.0, 1.0, 0.20),       // #ffffff33 fill-hover
+            self.gpu.brush(0.090, 0.388, 0.902, 0.95), // #1763e6 accent
+            self.gpu.brush(0.82, 0.22, 0.24, 0.88),    // #ff8d85 muted stop pill
+            self.gpu.brush(0.95, 0.30, 0.30, 0.98),
+            self.gpu.brush(0.400, 0.843, 1.0, 0.90),   // #66d7ff ice
         ) else {
             self.bar_layer.end_draw(&self.gpu);
             return;
@@ -1107,31 +1176,63 @@ impl OverlayApp {
             radiusX: (h - 2.0) / 2.0,
             radiusY: (h - 2.0) / 2.0,
         };
+        let sheen = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 2.0,
+                top: 2.0,
+                right: w - 2.0,
+                bottom: h * 0.56,
+            },
+            radiusX: (h - 4.0) / 2.2,
+            radiusY: (h - 4.0) / 2.2,
+        };
         unsafe {
             ctx.FillRectangle(&full, &hit_bg);
             ctx.FillRoundedRectangle(&pill, &pill_bg);
+            ctx.FillRoundedRectangle(&sheen, &pill_inner);
             ctx.DrawRoundedRectangle(&pill, &border, 1.0 * s, None);
         }
 
-        // Status indicator dot.
+        // Status indicator dot with soft outer halo.
         let (dr, dg, db) = status_rgb(self.state.orch_state);
-        if let Ok(dot_brush) = self.gpu.brush(dr, dg, db, 1.0) {
-            let dot = RawEllipse {
+        if let (Ok(dot_halo), Ok(dot_brush)) = (
+            self.gpu.brush(dr, dg, db, 0.28),
+            self.gpu.brush(dr, dg, db, 1.0),
+        ) {
+            let halo = RawEllipse {
                 point: Vec2 {
-                    x: 19.0 * s,
+                    x: 20.0 * s,
                     y: h / 2.0,
                 },
-                radius_x: 5.0 * s,
-                radius_y: 5.0 * s,
+                radius_x: 8.5 * s,
+                radius_y: 8.5 * s,
             };
-            unsafe { d2d_fill_ellipse(ctx, &dot, &dot_brush) };
+            let dot = RawEllipse {
+                point: Vec2 {
+                    x: 20.0 * s,
+                    y: h / 2.0,
+                },
+                radius_x: 4.5 * s,
+                radius_y: 4.5 * s,
+            };
+            unsafe {
+                d2d_fill_ellipse(ctx, &halo, &dot_halo);
+                d2d_fill_ellipse(ctx, &dot, &dot_brush);
+            }
         }
 
-        let short_status: String = self.state.status_text.chars().take(18).collect();
+        let show_wave = matches!(
+            self.state.orch_state,
+            OrchestratorState::PttListening
+                | OrchestratorState::LiveActive
+                | OrchestratorState::Planning
+        );
+        let status_right = if show_wave { 148.0 * s } else { 196.0 * s };
+        let short_status: String = self.state.status_text.chars().take(if show_wave { 15 } else { 22 }).collect();
         let status_rect = D2D_RECT_F {
-            left: 31.0 * s,
+            left: 34.0 * s,
             top: 0.0,
-            right: 146.0 * s,
+            right: status_right,
             bottom: h,
         };
         let status_w: Vec<u16> = short_status.encode_utf16().collect();
@@ -1146,8 +1247,43 @@ impl OverlayApp {
             );
         }
 
+        // Live 7-bar audio meter driven by actual mic RMS energy (or gentle pulse while planning).
+        if show_wave {
+            let raw_level = self
+                .state
+                .mic_level_src
+                .as_ref()
+                .map(|a| f32::from_bits(a.load(Ordering::Acquire)))
+                .unwrap_or(0.0);
+            let amp = if self.state.orch_state == OrchestratorState::Planning {
+                0.28
+            } else {
+                (raw_level * 9.0).clamp(0.08, 1.0)
+            };
+            let meter_x = 154.0 * s;
+            for i in 0..7usize {
+                let phase = self.state.wave_phase + i as f32 * 0.85;
+                let ridge = (0.35 + 0.65 * (phase.sin() * 0.5 + 0.5)) * amp;
+                let bh = (4.0 + ridge * 16.0) * s;
+                let bx = meter_x + (i as f32 * 5.2) * s;
+                let by = (h - bh) / 2.0;
+                let bar_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bx,
+                        top: by,
+                        right: bx + 2.8 * s,
+                        bottom: by + bh,
+                    },
+                    radiusX: 1.4 * s,
+                    radiusY: 1.4 * s,
+                };
+                let b = if i % 2 == 0 { &ice } else { &fg };
+                unsafe { ctx.FillRoundedRectangle(&bar_rr, b) };
+            }
+        }
+
         self.bar_buttons.clear();
-        let mut x = 152.0 * s;
+        let mut x = 204.0 * s;
         let btn_h = 26.0 * s;
         let btn_y = (h - btn_h) / 2.0;
         let specs: [(&str, f32, BarAction, bool, bool); 7] = [
@@ -1169,7 +1305,8 @@ impl OverlayApp {
             ("Stop", 46.0, BarAction::Stop, false, true),
             ("Cfg", 40.0, BarAction::Settings, false, false),
         ];
-        for (label, width_dip, action, active, is_stop) in specs {
+        for (idx, (label, width_dip, action, active, is_stop)) in specs.into_iter().enumerate() {
+            let hovered = self.state.hovered_bar_btn == Some(idx);
             let rect = D2D_RECT_F {
                 left: x,
                 top: btn_y,
@@ -1182,12 +1319,15 @@ impl OverlayApp {
                 radiusY: 11.0 * s,
             };
             let fill = if is_stop {
-                &stop_bg
+                if hovered { &stop_hover } else { &stop_bg }
             } else if active {
                 &active_bg
+            } else if hovered {
+                &hover_bg
             } else {
                 &muted
             };
+            let text_brush = if active || is_stop || hovered { &fg } else { &fg_dim };
             let wide: Vec<u16> = label.encode_utf16().collect();
             unsafe {
                 ctx.FillRoundedRectangle(&rr, fill);
@@ -1195,13 +1335,44 @@ impl OverlayApp {
                     &wide,
                     &self.gpu.fmt_chip,
                     &rect,
-                    &fg,
+                    text_brush,
                     Default::default(),
                     Default::default(),
                 );
             }
             self.bar_buttons.push(HitButton { rect, action });
             x += (width_dip + 5.0) * s;
+        }
+
+        // Subtle safety preset badge on the far right so the user knows current autonomy at a glance.
+        let preset_badge = match self.state.safety_preset {
+            SafetyPreset::Careful => "C",
+            SafetyPreset::Personal => "P",
+            SafetyPreset::Free => "F",
+        };
+        let badge_rect = D2D_RECT_F {
+            left: x + 1.0 * s,
+            top: btn_y + 2.0 * s,
+            right: x + 21.0 * s,
+            bottom: btn_y + btn_h - 2.0 * s,
+        };
+        let badge_rr = D2D1_ROUNDED_RECT {
+            rect: badge_rect,
+            radiusX: 8.0 * s,
+            radiusY: 8.0 * s,
+        };
+        let badge_w: Vec<u16> = preset_badge.encode_utf16().collect();
+        unsafe {
+            ctx.FillRoundedRectangle(&badge_rr, &muted);
+            ctx.DrawRoundedRectangle(&badge_rr, &border, 1.0 * s, None);
+            ctx.DrawText(
+                &badge_w,
+                &self.gpu.fmt_chip,
+                &badge_rect,
+                &fg_dim,
+                Default::default(),
+                Default::default(),
+            );
         }
 
         self.bar_layer.end_draw(&self.gpu);
@@ -1349,13 +1520,14 @@ impl OverlayApp {
 }
 
 fn status_rgb(state: OrchestratorState) -> (f32, f32, f32) {
+    // Aligned with Opensky tokens: ok=#4fe0b0, ice=#66d7ff, sky=#268bff, warn=#ffc861, stop=#ff8d85.
     match state {
-        OrchestratorState::Idle => (0.58, 0.64, 0.72),
-        OrchestratorState::PttListening => (0.02, 0.71, 0.83),
-        OrchestratorState::LiveActive => (0.06, 0.73, 0.51),
-        OrchestratorState::Planning | OrchestratorState::Reviewing => (0.96, 0.62, 0.04),
-        OrchestratorState::Acting => (0.23, 0.51, 0.96),
-        OrchestratorState::Stopped => (0.94, 0.27, 0.27),
+        OrchestratorState::Idle => (0.788, 0.863, 0.973),
+        OrchestratorState::PttListening => (0.400, 0.843, 1.0),
+        OrchestratorState::LiveActive => (0.310, 0.878, 0.690),
+        OrchestratorState::Planning | OrchestratorState::Reviewing => (1.0, 0.784, 0.380),
+        OrchestratorState::Acting => (0.149, 0.545, 1.0),
+        OrchestratorState::Stopped => (1.0, 0.553, 0.522),
     }
 }
 
@@ -1465,7 +1637,19 @@ unsafe extern "system" fn bar_wndproc(
                 }
                 return LRESULT(0);
             }
-            WM_LBUTTONUP | WM_MOUSEMOVE => return LRESULT(0),
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let hit = app.bar_buttons.iter().position(|b| {
+                    x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom
+                });
+                if hit != app.state.hovered_bar_btn {
+                    app.state.hovered_bar_btn = hit;
+                    app.render_bar();
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => return LRESULT(0),
             WM_DESTROY => {
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
@@ -1518,6 +1702,24 @@ fn create_settings_window(scale: f32, app_ptr: isize) -> Result<SettingsCtrls> {
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
+        )
+    };
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+    let border_color: u32 = SET_BORDER_COLOR;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
         )
     };
 

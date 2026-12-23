@@ -292,6 +292,11 @@ fn record_event(event: HookEvent) {
         if let Some(hk) = st.tracker.on_event(&event) {
             st.hotkeys.push(hk);
         }
+        // Keep a bounded tail because the orchestrator only consumes hotkeys/user_input_count
+        // unless a caller drains poll_events().
+        if st.events.len() >= 512 {
+            st.events.drain(..256);
+        }
         st.events.push(event);
     }
 }

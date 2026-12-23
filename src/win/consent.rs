@@ -3,7 +3,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS,
     DeleteObject, EndPaint, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
@@ -42,10 +45,12 @@ const ID_PAYLOAD: usize = 1004;
 const ID_COUNTDOWN: usize = 1005;
 const ID_SCROLL_HINT: usize = 1006;
 
-const BG_COLOR: u32 = 0x0020_1814; // RGB(20, 24, 32)
-const PANEL_COLOR: u32 = 0x0030_251E; // RGB(30, 37, 48)
-const TEXT_LIGHT: u32 = 0x00F6_EEE8; // RGB(232, 238, 246)
-const ACCENT_AMBER: u32 = 0x000B_9EF5; // RGB(245, 158, 11)
+// Deep-navy palette aligned with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
+const BG_COLOR: u32 = 0x003A_1C10; // #101c3a
+const PANEL_COLOR: u32 = 0x002C_1004; // #04102c
+const BORDER_COLOR: u32 = 0x005F_3622; // #22365f
+const TEXT_LIGHT: u32 = 0x00FF_FFFF; // #ffffff
+const ACCENT_AMBER: u32 = 0x0061_C8FF; // #ffc861
 
 /// Returns whether the escaped payload requires scroll-to-end acknowledgement before Allow.
 pub fn payload_requires_scroll(escaped_text: &str, overflows_viewport: bool) -> bool {
@@ -226,6 +231,24 @@ pub fn show_consent_modal_with_external(
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
+        )
+    };
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+    let border_color: u32 = BORDER_COLOR;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
         )
     };
 
@@ -652,6 +675,7 @@ fn set_px(img: &mut Bgra, x: i32, y: i32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_static(
     parent: HWND,
     text: &str,

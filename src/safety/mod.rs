@@ -3,7 +3,10 @@ pub mod keywords;
 pub mod shell;
 
 pub use approval::{ApprovalStore, ApprovalToken, DEFAULT_APPROVAL_TTL, DEFAULT_REVIEW_TIMEOUT_MS};
-pub use keywords::{classify_risk, escape_visible, max_risk, normalize_vi_en, normalize_vi_en_pair, risk_rank, strip_invisible};
+pub use keywords::{
+    classify_risk, escape_visible, is_benign_clear_label, max_risk, normalize_vi_en,
+    normalize_vi_en_pair, risk_rank, strip_invisible,
+};
 pub use shell::{
     is_registry_write, is_shell_hard_deny, normalize_shell_evasion, run_ps_cmdlet,
     validate_ps_cmdlet, validate_url,
@@ -111,6 +114,14 @@ pub fn is_mail_client(exe_name: &str) -> bool {
 
 pub fn is_file_manager(exe_name: &str) -> bool {
     normalize_exe_stem(exe_name) == "explorer"
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    if validate_url(url).is_err() {
+        return false;
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 fn normalize_key_name(key: &str) -> String {
@@ -433,35 +444,40 @@ impl SafetyGate {
             return Verdict::Deny { category: risk, reason };
         }
 
+        // In Personal/Free presets, allow validated http(s) URLs directly when no risk rule tripped,
+        // and still guard Careful preset and all other tainted actions (RunPsCmdlet, terminals, chats).
         let tainted = taint == TaintState::Tainted;
         if tainted && Self::taint_requires_review(action, active_app, risk) {
-            if preset == SafetyPreset::Free && risk == RiskCategory::Money {
-                return Verdict::Deny {
-                    category: RiskCategory::Money,
-                    reason: "money actions are blocked in Free preset".to_string(),
+            let safe_tainted_nav = matches!(action, DesktopAction::OpenUrl { url } if risk == RiskCategory::None && preset != SafetyPreset::Careful && is_safe_http_url(url));
+            if !safe_tainted_nav {
+                if preset == SafetyPreset::Free && risk == RiskCategory::Money {
+                    return Verdict::Deny {
+                        category: RiskCategory::Money,
+                        reason: "money actions are blocked in Free preset".to_string(),
+                    };
+                }
+                if preset == SafetyPreset::Free && permanent_delete {
+                    return Verdict::Deny {
+                        category: RiskCategory::Delete,
+                        reason: "permanent deletion is blocked in Free preset".to_string(),
+                    };
+                }
+                let cat = if risk == RiskCategory::None {
+                    RiskCategory::ExternalTainted
+                } else {
+                    risk
+                };
+                let msg = if reason.is_empty() {
+                    "tainted context cannot auto-run this action".to_string()
+                } else {
+                    format!("{reason} (tainted context)")
+                };
+                return Verdict::Ask {
+                    category: cat,
+                    reason: msg,
+                    spoken_allowed: false,
                 };
             }
-            if preset == SafetyPreset::Free && permanent_delete {
-                return Verdict::Deny {
-                    category: RiskCategory::Delete,
-                    reason: "permanent deletion is blocked in Free preset".to_string(),
-                };
-            }
-            let cat = if risk == RiskCategory::None {
-                RiskCategory::ExternalTainted
-            } else {
-                risk
-            };
-            let msg = if reason.is_empty() {
-                "tainted context cannot auto-run this action".to_string()
-            } else {
-                format!("{reason} (tainted context)")
-            };
-            return Verdict::Ask {
-                category: cat,
-                reason: msg,
-                spoken_allowed: false,
-            };
         }
 
         match risk {
@@ -591,6 +607,21 @@ impl SafetyGate {
                 }
                 let multiline = contains_line_break(text);
                 let mut cat = classify_risk(text);
+                // Plain text typed into a search bar/document (not a terminal, IDE, messenger, or mail
+                // client) is input text rather than clicking a destructive/send button. Still check
+                // credentials and shell-destructive text everywhere.
+                if !is_terminal_or_ide(active_app)
+                    && !is_messenger(active_app)
+                    && !is_mail_client(active_app)
+                    && !matches!(
+                        cat,
+                        RiskCategory::None
+                            | RiskCategory::ShellDestructive
+                            | RiskCategory::Credentials
+                    )
+                {
+                    cat = RiskCategory::None;
+                }
                 let mut msg = if cat == RiskCategory::None {
                     String::new()
                 } else {
@@ -610,7 +641,15 @@ impl SafetyGate {
                 let Some(name) = target_name.as_deref() else {
                     return (RiskCategory::None, String::new(), false);
                 };
-                let cat = classify_risk(name);
+                let cat = if is_benign_clear_label(name)
+                    && !is_file_manager(active_app)
+                    && !is_mail_client(active_app)
+                    && !is_messenger(active_app)
+                {
+                    RiskCategory::None
+                } else {
+                    classify_risk(name)
+                };
                 let msg = if cat == RiskCategory::None {
                     String::new()
                 } else {
@@ -1157,5 +1196,179 @@ mod tests {
     async fn run_ps_cmdlet_executes_safe_get_date() {
         let out = run_ps_cmdlet(&PsCmdlet::GetDate).await.unwrap();
         assert!(out.trim().contains('T'), "expected ISO date, got: {out}");
+    }
+
+    #[test]
+    fn benign_clear_and_search_typing_do_not_prompt_in_browser() {
+        let held = HeldTracker::new();
+        for label in ["Xóa", "xoá", "Xóa chữ", "Clear", "Clear search", "erase"] {
+            let click = DesktopAction::Click {
+                x: 596,
+                y: 60,
+                button: MouseButton::Left,
+                target_name: Some(label.to_string()),
+            };
+            assert_eq!(
+                SafetyGate::evaluate(
+                    &click,
+                    Origin::Model,
+                    TaintState::Tainted,
+                    SafetyPreset::Personal,
+                    "chrome.exe",
+                    false,
+                    &held,
+                    None
+                ),
+                Verdict::Allow,
+                "browser clear button '{label}' should not prompt"
+            );
+        }
+        // Delete-keyword labels in Explorer, mail, or messenger must still ask.
+        for label in ["Xóa", "xoá", "erase"] {
+            let click = DesktopAction::Click {
+                x: 596,
+                y: 60,
+                button: MouseButton::Left,
+                target_name: Some(label.to_string()),
+            };
+            for app in ["explorer.exe", "outlook.exe", "discord.exe"] {
+                assert!(
+                    matches!(
+                        SafetyGate::evaluate(
+                            &click,
+                            Origin::Model,
+                            TaintState::Tainted,
+                            SafetyPreset::Personal,
+                            app,
+                            false,
+                            &held,
+                            None
+                        ),
+                        Verdict::Ask {
+                            category: RiskCategory::Delete,
+                            ..
+                        }
+                    ),
+                    "label '{label}' in {app} must ask"
+                );
+            }
+        }
+        // Truly destructive labels still prompt in Chrome.
+        for bad in ["Xóa lịch sử", "Xóa tài khoản", "Delete account", "Xóa vĩnh viễn"] {
+            let click = DesktopAction::Click {
+                x: 100,
+                y: 100,
+                button: MouseButton::Left,
+                target_name: Some(bad.to_string()),
+            };
+            assert!(matches!(
+                SafetyGate::evaluate(
+                    &click,
+                    Origin::Model,
+                    TaintState::Tainted,
+                    SafetyPreset::Personal,
+                    "chrome.exe",
+                    false,
+                    &held,
+                    None
+                ),
+                Verdict::Ask {
+                    category: RiskCategory::Delete,
+                    ..
+                }
+            ));
+        }
+        // Typing a search query containing "xoa"/"mua"/"gui" in Chrome is safe, while credentials still prompt.
+        let search_query = DesktopAction::Type {
+            text: "cách xóa lịch sử youtube".to_string(),
+        };
+        assert_eq!(
+            SafetyGate::evaluate(
+                &search_query,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Allow
+        );
+        let secret = DesktopAction::Type {
+            text: "my password is 123".to_string(),
+        };
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &secret,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Ask {
+                category: RiskCategory::Credentials,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tainted_open_url_allows_http_in_personal_and_asks_in_careful() {
+        let held = HeldTracker::new();
+        let yt = DesktopAction::OpenUrl {
+            url: "https://www.youtube.com".to_string(),
+        };
+        assert_eq!(
+            SafetyGate::evaluate(
+                &yt,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Allow
+        );
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &yt,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Careful,
+                "chrome.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Ask {
+                category: RiskCategory::ExternalTainted,
+                ..
+            }
+        ));
+        let mail = DesktopAction::OpenUrl {
+            url: "mailto:test@example.com".to_string(),
+        };
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &mail,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "chrome.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Ask {
+                category: RiskCategory::ExternalTainted,
+                ..
+            }
+        ));
     }
 }
