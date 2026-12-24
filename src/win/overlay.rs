@@ -1517,12 +1517,12 @@ impl OverlayApp {
                 | OrchestratorState::LiveActive
                 | OrchestratorState::Planning
         );
-        let status_right = if show_wave { 114.0 * s } else { 170.0 * s };
+        let status_right = if show_wave { 122.0 * s } else { 170.0 * s };
         let short_status: String = self
             .state
             .status_text
             .chars()
-            .take(if show_wave { 11 } else { 18 })
+            .take(if show_wave { 12 } else { 18 })
             .collect();
         let status_rect = D2D_RECT_F {
             left: 43.0 * s,
@@ -2350,13 +2350,23 @@ fn should_auto_show_reply_sheet(state: OrchestratorState, text: &str) -> bool {
     if t.is_empty()
         || matches!(
             t,
-            "Idle" | "Idle (FxSound)" | "Done" | "Resumed" | "Live off" | "No speech"
+            "Idle"
+                | "Idle (FxSound)"
+                | "Done"
+                | "Resumed"
+                | "Live off"
+                | "No speech"
+                | "Cancelled"
+                | "STT timeout"
         )
+        || t.starts_with("Mode: ")
+        || t.starts_with("Stopped (")
+        || t.starts_with("Safety: ")
     {
         return false;
     }
     t.contains('\n')
-        || t.chars().count() > 36
+        || t.chars().count() > 18
         || t.starts_with("AI err:")
         || t.starts_with("STT err:")
         || t.starts_with("Live err:")
@@ -3468,6 +3478,14 @@ mod tests {
         assert!(!should_auto_show_reply_sheet(OrchestratorState::Idle, "Idle"));
         assert!(!should_auto_show_reply_sheet(OrchestratorState::Idle, "Done"));
         assert!(!should_auto_show_reply_sheet(
+            OrchestratorState::Idle,
+            "Mode: Guide (Smart)"
+        ));
+        assert!(!should_auto_show_reply_sheet(
+            OrchestratorState::Idle,
+            "Stopped (ui_stop_button)"
+        ));
+        assert!(!should_auto_show_reply_sheet(
             OrchestratorState::Stopped,
             "Stopped (ui_stop_button)"
         ));
@@ -3478,6 +3496,10 @@ mod tests {
         assert!(should_auto_show_reply_sheet(
             OrchestratorState::Idle,
             "AI err: timed out"
+        ));
+        assert!(should_auto_show_reply_sheet(
+            OrchestratorState::Idle,
+            "10:30:00 CH - Thứ Năm"
         ));
         assert!(should_auto_show_reply_sheet(
             OrchestratorState::Idle,

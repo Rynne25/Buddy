@@ -126,15 +126,21 @@ async fn live_aistudio_http_vision_tts_transcribe_and_live() {
     let _com = ComGuard::init_mta().expect("MTA init");
     let cfg = load_config().expect("load_config");
     let http = AiHttpClient::from_config(&cfg).expect("AiHttpClient");
+    let _ = http.health_check().await.expect("health_check");
+    let t0 = Instant::now();
     let st = http.health_check().await.expect("health_check");
+    let health_lat = t0.elapsed();
     println!(
-        "health version={} ready={} accounts={}/{}",
-        st.version, st.ready, st.accounts_ready, st.accounts_total
+        "[BENCHMARK] health_check: {:?} (version={} ready={} accounts={}/{})",
+        health_lat, st.version, st.ready, st.accounts_ready, st.accounts_total
     );
     assert!(st.ready && st.accounts_ready > 0);
 
+    let t0 = Instant::now();
     let mut cap = ScreenCapture::new().expect("ScreenCapture");
     let frame = cap.capture_frame(0, cfg.max_frame_edge, cfg.jpeg_quality).expect("capture");
+    let cap_lat = t0.elapsed();
+    println!("[BENCHMARK] screen_capture ({}x{} jpeg {} bytes): {:?}", frame.width, frame.height, frame.jpeg.len(), cap_lat);
 
     let mut questions = BTreeMap::new();
     questions.insert(
@@ -147,6 +153,7 @@ async fn live_aistudio_http_vision_tts_transcribe_and_live() {
             ]),
         },
     );
+    let t0 = Instant::now();
     let dec = http
         .decide_risk(&DecisionRequest {
             model: Some(cfg.model_decision.clone()),
@@ -158,8 +165,10 @@ async fn live_aistudio_http_vision_tts_transcribe_and_live() {
         })
         .await
         .expect("decide");
-    println!("decision={:?}", dec.answers.get("risk"));
+    let dec_lat = t0.elapsed();
+    println!("[BENCHMARK] decide_risk ({:?}): {:?}", dec.answers.get("risk"), dec_lat);
 
+    let t0 = Instant::now();
     let plan = http
         .plan_next_step(&PlanRequest {
             model: Some(cfg.model_planner.clone()),
@@ -171,29 +180,77 @@ async fn live_aistudio_http_vision_tts_transcribe_and_live() {
             function_declarations: Some(desktop_tool_declarations()),
             temperature: Some(0.1),
             max_output_tokens: None,
+            thinking_level: Some("LOW".to_string()),
             turn_token: None,
         })
         .await
         .expect("plan_next_step");
+    let plan_lat = t0.elapsed();
     println!(
-        "plan_text={:?} tool_calls={}",
+        "[BENCHMARK] plan_next_step ({:?}): {:?} (tools={})",
         plan.text.chars().take(80).collect::<String>(),
+        plan_lat,
         plan.tool_calls.len()
     );
 
+    for fb_model in &cfg.model_planner_fallbacks {
+        let t0 = Instant::now();
+        let fb = http
+            .plan_next_step(&PlanRequest {
+                model: Some(fb_model.clone()),
+                system_instruction: Some("Reply strictly with OK.".to_string()),
+                contents: vec![PlanContent::user(vec![PlanPart::text("Say OK.")])],
+                function_declarations: None,
+                temperature: Some(0.0),
+                max_output_tokens: None,
+                thinking_level: Some("LOW".to_string()),
+                turn_token: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("fallback planner {fb_model} failed: {e}"));
+        let fb_lat = t0.elapsed();
+        assert!(
+            !fb.text.trim().is_empty(),
+            "fallback planner {fb_model} returned empty text"
+        );
+        println!(
+            "[BENCHMARK] fallback_planner ({fb_model}): {:?} -> {:?}",
+            fb_lat,
+            fb.text.trim()
+        );
+    }
+
+    let t0 = Instant::now();
     let tts = http
         .synthesize_speech("Mở Notepad giúp tôi", Some("Puck"))
         .await
         .expect("synthesize_speech");
+    let tts_lat = t0.elapsed();
     assert!(!tts.pcm16.is_empty());
-    println!("tts rate={} samples={}", tts.sample_rate, tts.pcm16.len());
+    println!("[BENCHMARK] synthesize_speech (rate={} samples={}): {:?}", tts.sample_rate, tts.pcm16.len(), tts_lat);
 
     let pcm16k = resample_linear_mono(&tts.pcm16, tts.sample_rate, 16_000);
+    let t0 = Instant::now();
+    let http_tr = http
+        .transcribe_audio(Some("gemini-transcribe-1"), &pcm16k, 16_000)
+        .await
+        .expect("http transcribe_audio");
+    let http_tr_lat = t0.elapsed();
+    println!("[BENCHMARK] http_transcribe_1 ({http_tr:?}): {:?}", http_tr_lat);
+    assert!(
+        http_tr.to_lowercase().contains("notepad"),
+        "expected HTTP transcript to mention Notepad, got {http_tr:?}"
+    );
     let live_client = LiveClient::from_config(&cfg).expect("LiveClient");
+    let t0 = Instant::now();
     let tr_session = live_client
         .connect(LiveConfig::transcribe(cfg.model_transcribe.clone()))
         .await
         .expect("transcribe connect");
+    let tr_conn_lat = t0.elapsed();
+    println!("[BENCHMARK] transcribe_ws_connect: {:?}", tr_conn_lat);
+
+    let t0 = Instant::now();
     for chunk in pcm16k.chunks(1600) {
         tr_session.send_audio_pcm16(chunk, 16_000).await.expect("send audio");
     }
@@ -203,35 +260,129 @@ async fn live_aistudio_http_vision_tts_transcribe_and_live() {
         .expect("send tail silence");
     tr_session.send_audio_stream_end().await.expect("send audioStreamEnd");
 
-    let mut transcript = String::new();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut final_tr = String::new();
+    let mut interim_tr = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_secs(4), tr_session.next_event()).await {
-            Ok(Ok(Some(LiveEvent::InterimInputTranscript(t))))
-            | Ok(Ok(Some(LiveEvent::InputTranscript(t)))) => {
-                transcript = t;
+        match tokio::time::timeout(Duration::from_secs(8), tr_session.next_event()).await {
+            Ok(Ok(Some(LiveEvent::InterimInputTranscript(t)))) => {
+                interim_tr = t;
+            }
+            Ok(Ok(Some(LiveEvent::InputTranscript(t)))) => {
+                final_tr = t;
             }
             Ok(Ok(Some(LiveEvent::GenerationComplete)))
             | Ok(Ok(Some(LiveEvent::TurnComplete)))
             | Ok(Ok(None)) => break,
-            Ok(Ok(Some(_))) => {}
+            Ok(Ok(Some(other))) => {
+                println!("  [transcribe_ws event] {other:?}");
+            }
             Ok(Err(e)) => panic!("transcribe error: {e}"),
-            Err(_) => break,
+            Err(_) => {
+                println!("  [transcribe_ws timeout waiting for event]");
+                break;
+            }
         }
     }
+    let transcript = if !final_tr.trim().is_empty() {
+        final_tr
+    } else {
+        interim_tr
+    };
+    let tr_lat = t0.elapsed();
     let _ = tr_session.close().await;
-    println!("transcribe_result={transcript:?}");
+    println!("[BENCHMARK] transcribe_result ({transcript:?}): {:?}", tr_lat);
     assert!(
         transcript.to_lowercase().contains("notepad"),
         "expected transcript to mention Notepad, got {transcript:?}"
     );
 
+    let t0 = Instant::now();
     let mut live_cfg = LiveConfig::live(cfg.model_live.clone());
     live_cfg.system_instruction = Some("You are Buddy.".to_string());
     live_cfg.tools = Some(desktop_tool_declarations());
     let live_session = live_client.connect(live_cfg).await.expect("live connect");
+    let live_conn_lat = t0.elapsed();
     let sent = live_session.send_frame(&frame.jpeg).await.expect("send_frame");
     assert!(sent, "expected first frame sent");
+
+    let t_turn = Instant::now();
+    for chunk in pcm16k.chunks(1600) {
+        live_session
+            .send_audio_pcm16(chunk, 16_000)
+            .await
+            .expect("live send audio");
+    }
+    live_session
+        .send_audio_pcm16(&vec![0i16; 8000], 16_000)
+        .await
+        .expect("live send tail silence");
+    live_session
+        .send_audio_stream_end()
+        .await
+        .expect("live send audioStreamEnd");
+
+    let mut live_in_text = String::new();
+    let mut live_out_text = String::new();
+    let mut live_audio_chunks = 0usize;
+    let mut live_tool_calls: Vec<String> = Vec::new();
+    let mut responded_tool = false;
+    let live_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < live_deadline {
+        match tokio::time::timeout(Duration::from_secs(8), live_session.next_event()).await {
+            Ok(Ok(Some(LiveEvent::InputTranscript(t)))) => {
+                live_in_text = t;
+            }
+            Ok(Ok(Some(LiveEvent::OutputTranscript(t)))) => {
+                live_out_text.push_str(&t);
+            }
+            Ok(Ok(Some(LiveEvent::AudioChunk { pcm16, .. }))) if !pcm16.is_empty() => {
+                live_audio_chunks += 1;
+            }
+            Ok(Ok(Some(LiveEvent::ToolCall(calls)))) => {
+                for call in calls {
+                    live_tool_calls.push(call.name.clone());
+                    live_session
+                        .send_tool_response(
+                            call.id.as_deref().unwrap_or(""),
+                            &call.name,
+                            serde_json::json!({ "ok": true, "simulated": true }),
+                        )
+                        .await
+                        .expect("live send_tool_response");
+                    responded_tool = true;
+                }
+            }
+            Ok(Ok(Some(LiveEvent::TurnComplete)))
+            | Ok(Ok(Some(LiveEvent::GenerationComplete))) => {
+                if !responded_tool && live_out_text.is_empty() && live_audio_chunks == 0 {
+                    // Wait one beat for post-tool turn or trailing events only if nothing received yet.
+                    if live_tool_calls.is_empty() {
+                        break;
+                    }
+                } else if !live_out_text.is_empty() || live_audio_chunks > 0 {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(_))) => {}
+            Ok(Err(e)) => panic!("live session error: {e}"),
+            Err(_) => break,
+        }
+    }
+    let live_turn_lat = t_turn.elapsed();
     let _ = live_session.close().await;
-    println!("live_session connect + send_frame + close OK");
+    assert!(
+        !live_out_text.trim().is_empty() || live_audio_chunks > 0 || !live_tool_calls.is_empty(),
+        "expected live_session audio/text/tool turn response (in={live_in_text:?})"
+    );
+    println!(
+        "[BENCHMARK] live_session_ws (connect={:?}, turn={:?}, in={:?}, tools={:?}, audio_chunks={}, out={:?})",
+        live_conn_lat,
+        live_turn_lat,
+        live_in_text,
+        live_tool_calls,
+        live_audio_chunks,
+        live_out_text.chars().take(60).collect::<String>()
+    );
 }

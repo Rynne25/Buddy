@@ -222,6 +222,7 @@ pub struct PlanRequest {
     pub function_declarations: Option<Value>,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
+    pub thinking_level: Option<String>,
     pub turn_token: Option<String>,
 }
 
@@ -234,6 +235,7 @@ impl Default for PlanRequest {
             function_declarations: None,
             temperature: Some(0.0),
             max_output_tokens: None,
+            thinking_level: None,
             turn_token: None,
         }
     }
@@ -723,6 +725,134 @@ impl AiHttpClient {
             bytes.len()
         )))
     }
+
+    /// Transcribes mono PCM16 audio via `POST /v1beta/models/{model}:generateContent`
+    /// using an inline WAV payload (~1.5s on `gemini-transcribe-1`).
+    pub async fn transcribe_audio(
+        &self,
+        model_override: Option<&str>,
+        pcm16: &[i16],
+        sample_rate: u32,
+    ) -> Result<String> {
+        if pcm16.is_empty() || sample_rate == 0 {
+            return Ok(String::new());
+        }
+        let wav = encode_wav_pcm16_mono(pcm16, sample_rate)?;
+        let wav_b64 = BASE64.encode(&wav);
+        let models = build_transcribe_chain(model_override);
+        let body = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {
+                        "text": "Transcribe the spoken speech verbatim in its spoken language (Vietnamese or English). Output ONLY the transcript text; output nothing if there is no speech."
+                    },
+                    {
+                        "inlineData": {
+                            "mimeType": "audio/wav",
+                            "data": wav_b64
+                        }
+                    }
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.0
+            }
+        });
+
+        let mut last_err = None;
+        for (idx, model) in models.iter().enumerate() {
+            let url = format!("{}/v1beta/models/{model}:generateContent", self.base_url);
+            let resp = match self.http.post(&url).json(&body).send().await {
+                Ok(r) => r,
+                Err(e) if is_transient_reqwest_error(&e) && idx + 1 < models.len() => {
+                    warn!(model = %model, error = %e, "transcribe transport error; trying fallback");
+                    last_err = Some(BuddyError::Ai(format!("transcribe '{model}' failed: {e}")));
+                    continue;
+                }
+                Err(e) => return Err(BuddyError::Ai(format!("transcribe '{model}' failed: {e}"))),
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                let snippet = read_error_snippet(resp).await;
+                let err = BuddyError::Ai(format!("transcribe '{model}' HTTP {status}: {snippet}"));
+                if (is_transient_status(status) || status == StatusCode::NOT_FOUND)
+                    && idx + 1 < models.len()
+                {
+                    warn!(model = %model, %status, "transcribe HTTP error; trying fallback");
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let payload: Value = resp
+                .json()
+                .await
+                .map_err(|e| BuddyError::Ai(format!("invalid transcribe JSON: {e}")))?;
+            let parsed = parse_plan_response(model, &payload)?;
+            return Ok(parsed.text.trim().to_string());
+        }
+
+        Err(last_err.unwrap_or_else(|| BuddyError::Ai("no transcribe model configured".into())))
+    }
+}
+
+/// Encodes mono 16-bit PCM samples into a canonical 44-byte RIFF/WAVE PCM16 buffer.
+pub fn encode_wav_pcm16_mono(pcm16: &[i16], sample_rate: u32) -> Result<Vec<u8>> {
+    if sample_rate == 0 {
+        return Err(BuddyError::Ai("WAV sample rate must be > 0".into()));
+    }
+    let data_bytes = pcm16
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| BuddyError::Ai("WAV audio payload exceeds 4 GiB limit".into()))?;
+    let riff_size = data_bytes
+        .checked_add(36)
+        .ok_or_else(|| BuddyError::Ai("WAV RIFF size overflow".into()))?;
+    let byte_rate = sample_rate
+        .checked_mul(2)
+        .ok_or_else(|| BuddyError::Ai("WAV byte rate overflow".into()))?;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &sample in pcm16 {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn build_transcribe_chain(model_override: Option<&str>) -> Vec<String> {
+    let mut models = Vec::with_capacity(3);
+    let mut push_unique = |m: &str| {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && !models.iter().any(|existing: &String| existing == trimmed) {
+            models.push(trimmed.to_owned());
+        }
+    };
+    if let Some(m) = model_override
+        && !m.trim().is_empty()
+        && !m.to_ascii_lowercase().contains("live")
+    {
+        push_unique(m);
+    }
+    push_unique("gemini-transcribe-1");
+    push_unique("gemini-3.5-transcribe");
+    models
 }
 
 /// Parses a RIFF/WAVE PCM16 buffer (skipping metadata chunks) into mono `Vec<i16>`.
@@ -900,6 +1030,14 @@ fn build_plan_body(req: &PlanRequest) -> Value {
     }
     if let Some(max_tok) = req.max_output_tokens {
         gen_cfg.insert("maxOutputTokens".into(), json!(max_tok));
+    }
+    if let Some(level) = req.thinking_level.as_deref()
+        && !level.trim().is_empty()
+    {
+        gen_cfg.insert(
+            "thinkingConfig".into(),
+            json!({ "thinkingLevel": level.trim() }),
+        );
     }
     if !gen_cfg.is_empty() {
         body.insert("generationConfig".into(), Value::Object(gen_cfg));
@@ -1567,6 +1705,81 @@ mod tests {
         let audio = client.synthesize_speech("Xin chào Buddy", None).await.unwrap();
         assert_eq!(audio.sample_rate, 24_000);
         assert_eq!(audio.pcm16, vec![10, -20, 300]);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn build_plan_body_includes_thinking_level_when_set() {
+        let req = PlanRequest {
+            contents: vec![PlanContent::user(vec![PlanPart::text("hi")])],
+            thinking_level: Some("LOW".to_string()),
+            ..Default::default()
+        };
+        let body = build_plan_body(&req);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+    }
+
+    #[test]
+    fn encode_wav_pcm16_mono_round_trips_through_parser() {
+        let samples = vec![0i16, 1500, -1500, i16::MAX, i16::MIN];
+        let wav = encode_wav_pcm16_mono(&samples, 16_000).unwrap();
+        let decoded = parse_wav_pcm16(&wav).unwrap();
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.pcm16, samples);
+    }
+
+    #[tokio::test]
+    async fn transcribe_audio_posts_wav_and_handles_empty_silence_candidate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (line, _, body) = read_http_request(&mut stream).await;
+                assert!(line.starts_with("POST /v1beta/models/gemini-transcribe-1:generateContent "));
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    parsed["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+                    "audio/wav"
+                );
+                let resp = if idx == 0 {
+                    json!({
+                        "candidates": [{
+                            "content": { "role": "model", "parts": [{ "text": "Mở Notepad giúp tôi." }] },
+                            "finishReason": "STOP"
+                        }]
+                    })
+                } else {
+                    json!({
+                        "candidates": [{ "finishReason": "STOP", "index": 0 }]
+                    })
+                };
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    resp.to_string().as_bytes(),
+                )
+                .await;
+            }
+        });
+
+        let client = AiHttpClient::from_config(&test_config(format!("http://{addr}"))).unwrap();
+        let text = client
+            .transcribe_audio(Some("gemini-transcribe-live-1"), &[100, -100, 200], 16_000)
+            .await
+            .unwrap();
+        assert_eq!(text, "Mở Notepad giúp tôi.");
+
+        let silence = client
+            .transcribe_audio(None, &[0, 0, 0], 16_000)
+            .await
+            .unwrap();
+        assert_eq!(silence, "");
         server.await.unwrap();
     }
 }

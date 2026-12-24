@@ -13,7 +13,9 @@ pub use shell::{
     validate_ps_cmdlet, validate_url,
 };
 
-use crate::types::{DesktopAction, Origin, RiskCategory, SafetyPreset, TaintState, Verdict};
+use crate::types::{
+    DesktopAction, Origin, PsCmdlet, RiskCategory, SafetyPreset, TaintState, Verdict,
+};
 use std::collections::BTreeSet;
 
 const TERMINAL_OR_IDE_EXES: &[&str] = &[
@@ -363,6 +365,18 @@ fn is_safe_nav_chord(chord: &[String]) -> bool {
     false
 }
 
+fn is_safe_tainted_ps_cmdlet(cmd: &PsCmdlet) -> bool {
+    matches!(
+        cmd,
+        PsCmdlet::GetDate
+            | PsCmdlet::GetVolume
+            | PsCmdlet::GetProcess { .. }
+            | PsCmdlet::GetService { .. }
+            | PsCmdlet::GetNetIpAddress
+            | PsCmdlet::GetComputerInfo
+    )
+}
+
 /// Evaluates desktop actions against hard-denies, password blackout, taint propagation,
 /// held-modifier chords, bilingual risk keywords, and the active `SafetyPreset`.
 pub struct SafetyGate;
@@ -445,12 +459,20 @@ impl SafetyGate {
             return Verdict::Deny { category: risk, reason };
         }
 
-        // In Personal/Free presets, allow validated http(s) URLs directly when no risk rule tripped,
-        // and still guard Careful preset and all other tainted actions (RunPsCmdlet, terminals, chats).
+        // In Personal/Free presets, allow validated http(s) URLs and safe non-data-exfil
+        // PowerShell cmdlets (e.g. GetDate, GetProcess, GetVolume) without prompting, while
+        // still guarding Careful preset, file/clipboard/network PowerShell, terminals, and chats.
         let tainted = taint == TaintState::Tainted;
         if tainted && Self::taint_requires_review(action, active_app, risk) {
             let safe_tainted_nav = matches!(action, DesktopAction::OpenUrl { url } if risk == RiskCategory::None && preset != SafetyPreset::Careful && is_safe_http_url(url));
-            if !safe_tainted_nav {
+            let safe_tainted_ps = matches!(
+                action,
+                DesktopAction::RunPsCmdlet { cmd }
+                    if risk == RiskCategory::None
+                        && preset != SafetyPreset::Careful
+                        && is_safe_tainted_ps_cmdlet(cmd)
+            );
+            if !safe_tainted_nav && !safe_tainted_ps {
                 if preset == SafetyPreset::Free && risk == RiskCategory::Money {
                     return Verdict::Deny {
                         category: RiskCategory::Money,
@@ -958,13 +980,14 @@ mod tests {
             }
         ));
 
-        // Tainted context blocks auto-run of PsCmdlet, OpenUrl, and terminal typing
-        let ps = DesktopAction::RunPsCmdlet {
+        // Tainted context blocks auto-run of file/clipboard/network PsCmdlet, OpenUrl (Careful),
+        // and terminal typing, while safe system-status cmdlets run without nagging in Personal/Free.
+        let ps_date = DesktopAction::RunPsCmdlet {
             cmd: PsCmdlet::GetDate,
         };
         assert_eq!(
             SafetyGate::evaluate(
-                &ps,
+                &ps_date,
                 Origin::Model,
                 TaintState::Clean,
                 SafetyPreset::Personal,
@@ -975,9 +998,41 @@ mod tests {
             ),
             Verdict::Allow
         );
+        assert_eq!(
+            SafetyGate::evaluate(
+                &ps_date,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "notepad.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Allow
+        );
         assert!(matches!(
             SafetyGate::evaluate(
-                &ps,
+                &ps_date,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Careful,
+                "notepad.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Ask {
+                spoken_allowed: false,
+                ..
+            }
+        ));
+        let ps_clip = DesktopAction::RunPsCmdlet {
+            cmd: PsCmdlet::GetClipboard,
+        };
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &ps_clip,
                 Origin::Model,
                 TaintState::Tainted,
                 SafetyPreset::Free,
@@ -987,6 +1042,30 @@ mod tests {
                 None
             ),
             Verdict::Ask {
+                category: RiskCategory::ExternalTainted,
+                spoken_allowed: false,
+                ..
+            }
+        ));
+        let ps_file = DesktopAction::RunPsCmdlet {
+            cmd: PsCmdlet::GetContent {
+                path: r"C:\Users\demo\notes.txt".to_string(),
+                tail: Some(10),
+            },
+        };
+        assert!(matches!(
+            SafetyGate::evaluate(
+                &ps_file,
+                Origin::Model,
+                TaintState::Tainted,
+                SafetyPreset::Personal,
+                "notepad.exe",
+                false,
+                &held,
+                None
+            ),
+            Verdict::Ask {
+                category: RiskCategory::ExternalTainted,
                 spoken_allowed: false,
                 ..
             }

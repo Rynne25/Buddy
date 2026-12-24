@@ -1,5 +1,5 @@
 use crate::safety::keywords::{normalize_vi_en_pair, strip_invisible};
-use crate::types::{ControlMode, DesktopAction, MouseButton};
+use crate::types::{ControlMode, DesktopAction, MouseButton, PsCmdlet};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,7 @@ pub enum FastCommand {
     ConsentAllow,
     ConsentDeny,
     ShowHelp,
+    Reply(String),
 }
 
 /// Parses a whole-utterance bilingual (VI accented/folded + EN) fast-path command.
@@ -124,7 +125,8 @@ pub fn match_fast_command(raw: &str, mode: ControlMode) -> Option<FastCommand> {
             | FastCommand::Resume
             | FastCommand::ConsentAllow
             | FastCommand::ConsentDeny
-            | FastCommand::ShowHelp => Some(cmd),
+            | FastCommand::ShowHelp
+            | FastCommand::Reply(_) => Some(cmd),
         },
         ControlMode::Smart | ControlMode::Drive => Some(cmd),
     }
@@ -207,6 +209,10 @@ fn has_clause_separator(s: &str) -> bool {
 
 fn has_clause_joiner(folded: &str) -> bool {
     let tokens: Vec<&str> = folded.split_whitespace().collect();
+    // `roi` here means "then" (multi-step joiner), EXCEPT in `"may gio roi"` ("what time is it now").
+    if folded == "may gio roi" || folded == "bay gio may gio roi" {
+        return false;
+    }
     if tokens.iter().any(|t| CLAUSE_JOINERS_1.contains(t)) {
         return true;
     }
@@ -302,6 +308,25 @@ fn parse_system_command(body: &str) -> Option<FastCommand> {
         "cho phep" | "dong y" | "allow" | "approve" => FastCommand::ConsentAllow,
         "tu choi" | "khong" | "deny" | "reject" | "refuse" => FastCommand::ConsentDeny,
         "tro giup" | "huong dan lenh" | "help" | "show help" => FastCommand::ShowHelp,
+        "xin chao" | "chao ban" | "chao buddy" | "chao" | "hello" | "hello buddy" | "hi"
+        | "hi buddy" | "hi there" | "hey" | "alo" | "alo buddy" | "hey buddy" | "buddy oi" => {
+            FastCommand::Reply(
+                "Chào bạn! Tôi là Buddy, sẵn sàng hỗ trợ bạn trên máy tính.".to_string(),
+            )
+        }
+        "cam on" | "cam on ban" | "cam on buddy" | "thank you" | "thanks" | "thanks buddy" => {
+            FastCommand::Reply("Không có chi! Cần gì bạn cứ gọi tôi nhé.".to_string())
+        }
+        "may gio" | "may gio roi" | "bay gio may gio" | "bay gio la may gio" | "what time"
+        | "what time is it" => FastCommand::Action(DesktopAction::RunPsCmdlet {
+            cmd: PsCmdlet::GetDate,
+        }),
+        "ban la ai" | "who are you" => FastCommand::Reply(
+            "Tôi là Buddy, trợ lý AI trên Windows điều khiển chuột, phím và ứng dụng theo lệnh của bạn.".to_string(),
+        ),
+        "ban lam duoc gi" | "what can you do" => FastCommand::Reply(
+            "Tôi có thể mở ứng dụng, tìm kiếm web, gõ văn bản, chụp màn hình và tự động hóa thao tác Windows theo giọng nói.".to_string(),
+        ),
         _ => return None,
     };
     Some(cmd)
@@ -844,6 +869,42 @@ mod tests {
         );
         assert_eq!(p("tạm dừng"), Some(FastCommand::Pause));
         assert_eq!(p("tiếp tục"), Some(FastCommand::Resume));
+        assert_eq!(
+            p("xin chào"),
+            Some(FastCommand::Reply(
+                "Chào bạn! Tôi là Buddy, sẵn sàng hỗ trợ bạn trên máy tính.".to_string()
+            ))
+        );
+        assert_eq!(
+            p("hey"),
+            Some(FastCommand::Reply(
+                "Chào bạn! Tôi là Buddy, sẵn sàng hỗ trợ bạn trên máy tính.".to_string()
+            ))
+        );
+        assert_eq!(
+            p("cảm ơn buddy"),
+            Some(FastCommand::Reply(
+                "Không có chi! Cần gì bạn cứ gọi tôi nhé.".to_string()
+            ))
+        );
+        assert_eq!(
+            p("mấy giờ rồi?"),
+            Some(FastCommand::Action(DesktopAction::RunPsCmdlet {
+                cmd: PsCmdlet::GetDate,
+            }))
+        );
+        assert_eq!(
+            p("what time is it"),
+            Some(FastCommand::Action(DesktopAction::RunPsCmdlet {
+                cmd: PsCmdlet::GetDate,
+            }))
+        );
+        assert_eq!(
+            p("bạn là ai"),
+            Some(FastCommand::Reply(
+                "Tôi là Buddy, trợ lý AI trên Windows điều khiển chuột, phím và ứng dụng theo lệnh của bạn.".to_string()
+            ))
+        );
         assert_eq!(p("tăng âm lượng"), Some(key_cmd(&["volumeup"])));
         assert_eq!(p("giảm âm lượng"), Some(key_cmd(&["volumedown"])));
         assert_eq!(p("tắt tiếng"), Some(key_cmd(&["volumemute"])));

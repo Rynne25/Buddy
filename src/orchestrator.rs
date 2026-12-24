@@ -39,13 +39,17 @@ use crate::win::uia::{LOOKUP_TIME_CAP_MS, UiaClient, resolve_target};
 use crate::win::winlist::{find_window_by_title_or_app, foreground_window};
 
 const MAX_PLAN_STEPS: usize = 12;
+const MAX_PLAN_SCREENSHOTS: usize = 2;
 const ANSWERED_CALLS_CAP: usize = 64;
 const POST_ALLOW_SETTLE_MS: u64 = 85;
 const PATCH_L1_THRESHOLD: u32 = 84;
-const PTT_RMS_SPEECH_THRESHOLD: f32 = 0.004;
+const PTT_RMS_SPEECH_THRESHOLD: f32 = 0.001;
 const PTT_CHANNEL_CAP: usize = 256;
+const PTT_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const PTT_STREAM_END_TIMEOUT: Duration = Duration::from_secs(5);
-const PTT_FINISH_TIMEOUT: Duration = Duration::from_secs(7);
+const PTT_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
+const PTT_MAX_BUFFER_SAMPLES: usize = 960_000; // 60s @ 16kHz
+const PTT_TAIL_SILENCE_SAMPLES: usize = 5120; // 320ms @ 16kHz
 const FALLBACK_TTS_VOICE: &str = "Puck";
 
 /// Bounded FIFO deduplication ring for Live `toolCall` IDs (prevents replay clicks).
@@ -610,6 +614,13 @@ impl Orchestrator {
                     );
                     return;
                 }
+                FastCommand::Reply(msg) => {
+                    self.set_state(OrchestratorState::Idle, msg.clone());
+                    if self.config.tts_enabled {
+                        self.speak_tts(&msg).await;
+                    }
+                    return;
+                }
             }
         }
 
@@ -653,6 +664,7 @@ impl Orchestrator {
                 function_declarations: fn_decls.clone(),
                 temperature: Some(0.2),
                 max_output_tokens: None,
+                thinking_level: Some("LOW".to_string()),
                 turn_token: turn_token.clone(),
             };
 
@@ -707,8 +719,12 @@ impl Orchestrator {
             // Preserve raw model parts including thoughtSignature for multi-turn echoing.
             contents.push(PlanContent::model(resp.parts));
 
+            let mut stop_requested = false;
             let mut user_parts = Vec::new();
             for call in resp.tool_calls {
+                if call.name == "stop" {
+                    stop_requested = true;
+                }
                 if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
                     self.emergency_stop("cancelled_in_plan_tool").await;
                     return;
@@ -744,20 +760,26 @@ impl Orchestrator {
                 ));
             }
 
+            if stop_requested {
+                debug!("plan execution finished cleanly via stop tool");
+                break;
+            }
+
             if let Ok(nf) = self.capture_screen() {
                 user_parts.push(PlanPart::image_jpeg(&nf.jpeg));
             }
             contents.push(PlanContent::user(user_parts));
+            prune_old_plan_screenshots(&mut contents, MAX_PLAN_SCREENSHOTS);
 
             debug!(step, "completed plan step");
             let _ = origin;
         }
 
         if let Some(text) = last_spoken {
+            self.set_state(OrchestratorState::Idle, text.clone());
             if self.config.tts_enabled {
                 self.speak_tts(&text).await;
             }
-            self.set_state(OrchestratorState::Idle, text);
         } else {
             self.set_state(OrchestratorState::Idle, "Done");
         }
@@ -788,8 +810,16 @@ impl Orchestrator {
         {
             let use_frame = matches!(
                 action,
-                DesktopAction::Click { .. } | DesktopAction::DoubleClick { .. }
-            );
+                DesktopAction::Click {
+                    target_name: None,
+                    ..
+                } | DesktopAction::DoubleClick {
+                    target_name: None,
+                    ..
+                }
+            ) || is_file_manager(&active_app)
+                || is_mail_client(&active_app)
+                || is_messenger(&active_app);
             decider_risk = self
                 .query_decider_risk(&summary, &active_app, use_frame)
                 .await;
@@ -950,6 +980,10 @@ impl Orchestrator {
                                                 _ => {}
                                             }
                                         }
+                                        self.set_state(
+                                            OrchestratorState::Reviewing,
+                                            format!("Review: {category:?}"),
+                                        );
                                     }
                                     Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                                         self.set_state(
@@ -960,6 +994,10 @@ impl Orchestrator {
                                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                                         if Instant::now() >= pending.deadline {
                                             pending.forward_task.abort();
+                                            self.set_state(
+                                                OrchestratorState::Reviewing,
+                                                format!("Review: {category:?}"),
+                                            );
                                         } else {
                                             self.pending_ptt = Some(pending);
                                         }
@@ -1068,8 +1106,8 @@ impl Orchestrator {
         self.set_state(OrchestratorState::Acting, summary);
         let result = match &action {
             DesktopAction::Stop => {
-                self.emergency_stop("action_stop").await;
-                Ok("stopped".to_string())
+                debug!("model requested plan stop");
+                Ok("plan completed".to_string())
             }
             DesktopAction::Screenshot => {
                 let frame = self.capture_screen()?;
@@ -1258,115 +1296,23 @@ impl Orchestrator {
         if self.ptt_session.is_some() || self.pending_ptt.is_some() {
             return Ok(());
         }
+        if let Some(player) = &self.audio_player {
+            player.cut();
+        }
         let (capture, pcm_rx) =
             AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
         self.overlay.set_mic_level_source(Some(capture.mic_level_handle()));
-        let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
+        let (pcm_tx, async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let live_client = self.live_client.clone();
-        let model = self.config.model_transcribe.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-
-        let forward_task = tokio::spawn(async move {
-            let cfg = LiveConfig::transcribe(model);
-            let session = match live_client.connect(cfg).await {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = result_tx.send(Err(err));
-                    return;
-                }
-            };
-
-            let mut transcript = String::new();
-            let mut spoke = false;
-            let mut chunks_sent: usize = 0;
-            let mut rx_closed = false;
-            let mut stream_end_deadline: Option<Instant> = None;
-            loop {
-                tokio::select! {
-                    maybe_chunk = async_pcm_rx.recv(), if !rx_closed => {
-                        match maybe_chunk {
-                            Some(chunk) => {
-                                if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
-                                    spoke = true;
-                                }
-                                chunks_sent += 1;
-                                if let Err(err) = session.send_audio_pcm16(&chunk, 16_000).await {
-                                    let _ = result_tx.send(Err(err));
-                                    return;
-                                }
-                            }
-                            None => {
-                                rx_closed = true;
-                                if !should_wait_for_stt_end(chunks_sent, spoke) {
-                                    break;
-                                }
-                                if let Err(err) = session.send_audio_stream_end().await {
-                                    let _ = result_tx.send(Err(err));
-                                    return;
-                                }
-                                stream_end_deadline = Some(Instant::now() + PTT_STREAM_END_TIMEOUT);
-                            }
-                        }
-                    }
-                    ev = session.next_event() => {
-                        match ev {
-                            Ok(Some(LiveEvent::InterimInputTranscript(t))) => {
-                                transcript = t;
-                            }
-                            Ok(Some(LiveEvent::InputTranscript(t))) => {
-                                transcript = t;
-                            }
-                            Ok(Some(LiveEvent::GenerationComplete)) | Ok(None) => break,
-                            Ok(Some(LiveEvent::Error(e))) => {
-                                let _ = result_tx.send(Err(BuddyError::Ai(e)));
-                                return;
-                            }
-                            Err(err) => {
-                                let _ = result_tx.send(Err(err));
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ = async {
-                        if let Some(deadline) = stream_end_deadline {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    }, if stream_end_deadline.is_some() => {
-                        break;
-                    }
-                }
-            }
-            let _ = session.close().await;
-            let out = if spoke && !transcript.trim().is_empty() {
-                transcript
-            } else {
-                String::new()
-            };
-            let _ = result_tx.send(Ok(out));
-        });
-
-        let stop_pump = Arc::clone(&stop_flag);
-        let pcm_tx_pump = pcm_tx.clone();
-        std::thread::Builder::new()
-            .name("buddy-ptt-consent-pump".into())
-            .spawn(move || {
-                while !stop_pump.load(Ordering::SeqCst) {
-                    match pcm_rx.recv_timeout(Duration::from_millis(40)) {
-                        Ok(chunk) => {
-                            if pcm_tx_pump.blocking_send(chunk).is_err() {
-                                break;
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
-            .ok();
+        let forward_task = spawn_ptt_transcribe_task(
+            self.live_client.clone(),
+            self.http.clone(),
+            self.config.model_transcribe.clone(),
+            async_pcm_rx,
+            result_tx,
+        );
+        spawn_ptt_pump_thread("buddy-ptt-consent-pump", pcm_rx, pcm_tx.clone(), &stop_flag);
 
         self.ptt_session = Some(PttHandle {
             capture,
@@ -1437,126 +1383,24 @@ impl Orchestrator {
         if self.ptt_session.is_some() || self.pending_ptt.is_some() {
             return Ok(());
         }
+        if let Some(player) = &self.audio_player {
+            player.cut();
+        }
         self.set_state(OrchestratorState::PttListening, "Listening...");
         let (capture, pcm_rx) =
             AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
         self.overlay.set_mic_level_source(Some(capture.mic_level_handle()));
-        let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
+        let (pcm_tx, async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let live_client = self.live_client.clone();
-        let model = self.config.model_transcribe.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-
-        let forward_task = tokio::spawn(async move {
-            let cfg = LiveConfig::transcribe(model);
-            let session = match live_client.connect(cfg).await {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = result_tx.send(Err(err));
-                    return;
-                }
-            };
-
-            let mut transcript = String::new();
-            let mut spoke = false;
-            let mut chunks_sent: usize = 0;
-            let mut rx_closed = false;
-            let mut stream_end_deadline: Option<Instant> = None;
-            loop {
-                tokio::select! {
-                    maybe_chunk = async_pcm_rx.recv(), if !rx_closed => {
-                        match maybe_chunk {
-                            Some(chunk) => {
-                                if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
-                                    spoke = true;
-                                }
-                                chunks_sent += 1;
-                                if let Err(err) = session.send_audio_pcm16(&chunk, 16_000).await {
-                                    let _ = result_tx.send(Err(err));
-                                    return;
-                                }
-                            }
-                            None => {
-                                rx_closed = true;
-                                if !should_wait_for_stt_end(chunks_sent, spoke) {
-                                    // AIStudio2API transcribe WS produces no reply on empty/silent streams.
-                                    break;
-                                }
-                                if let Err(err) = session.send_audio_stream_end().await {
-                                    let _ = result_tx.send(Err(err));
-                                    return;
-                                }
-                                stream_end_deadline = Some(Instant::now() + PTT_STREAM_END_TIMEOUT);
-                            }
-                        }
-                    }
-                    ev = session.next_event() => {
-                        match ev {
-                            Ok(Some(LiveEvent::InterimInputTranscript(t))) => {
-                                transcript = t;
-                            }
-                            Ok(Some(LiveEvent::InputTranscript(t))) => {
-                                transcript = t;
-                            }
-                            Ok(Some(LiveEvent::GenerationComplete)) => {
-                                break;
-                            }
-                            Ok(Some(LiveEvent::Error(e))) => {
-                                let _ = result_tx.send(Err(BuddyError::Ai(e)));
-                                return;
-                            }
-                            Ok(None) => break,
-                            Err(err) => {
-                                let _ = result_tx.send(Err(err));
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ = async {
-                        if let Some(deadline) = stream_end_deadline {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    }, if stream_end_deadline.is_some() => {
-                        debug!(
-                            chunks_sent,
-                            spoke,
-                            has_transcript = !transcript.trim().is_empty(),
-                            "PTT stream_end wait timed out"
-                        );
-                        break;
-                    }
-                }
-            }
-            let _ = session.close().await;
-            let out = if spoke && !transcript.trim().is_empty() {
-                transcript
-            } else {
-                String::new()
-            };
-            let _ = result_tx.send(Ok(out));
-        });
-
-        let stop_pump = Arc::clone(&stop_flag);
-        let pcm_tx_pump = pcm_tx.clone();
-        std::thread::Builder::new()
-            .name("buddy-ptt-pump".into())
-            .spawn(move || {
-                while !stop_pump.load(Ordering::SeqCst) {
-                    match pcm_rx.recv_timeout(Duration::from_millis(40)) {
-                        Ok(chunk) => {
-                            if pcm_tx_pump.blocking_send(chunk).is_err() {
-                                break;
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
-            .ok();
+        let forward_task = spawn_ptt_transcribe_task(
+            self.live_client.clone(),
+            self.http.clone(),
+            self.config.model_transcribe.clone(),
+            async_pcm_rx,
+            result_tx,
+        );
+        spawn_ptt_pump_thread("buddy-ptt-pump", pcm_rx, pcm_tx.clone(), &stop_flag);
 
         self.ptt_session = Some(PttHandle {
             capture,
@@ -1573,7 +1417,8 @@ impl Orchestrator {
             return;
         };
         self.overlay.set_mic_level_source(None);
-        p.stop_flag.store(true, Ordering::SeqCst);
+        // Drop capture first so buddy-audio-mic closes chunk_tx and buddy-ptt-pump drains
+        // any buffered tail samples before exiting on Disconnected.
         drop(p.capture);
         drop(p.pcm_tx);
         self.set_state(OrchestratorState::Planning, "Transcribing...");
@@ -2153,8 +1998,314 @@ fn should_skip_decider(action: &DesktopAction, active_app: &str) -> bool {
                 && !is_file_manager(active_app)
                 && is_safe_edit_or_nav_keypress(keys)
         }
+        DesktopAction::RunPsCmdlet { cmd } => !matches!(cmd, crate::types::PsCmdlet::GetClipboard),
         _ => false,
     }
+}
+
+fn append_pcm_capped(buf: &mut Vec<i16>, chunk: &[i16]) {
+    if buf.len() >= PTT_MAX_BUFFER_SAMPLES {
+        return;
+    }
+    let avail = PTT_MAX_BUFFER_SAMPLES - buf.len();
+    buf.extend_from_slice(&chunk[..chunk.len().min(avail)]);
+}
+
+fn prune_old_plan_screenshots(contents: &mut [PlanContent], keep_latest: usize) {
+    let mut kept = 0usize;
+    for content in contents.iter_mut().rev() {
+        if content.role != "user" {
+            continue;
+        }
+        let has_image = content.parts.iter().any(|p| {
+            matches!(
+                p,
+                PlanPart::InlineData { mime_type, .. } if mime_type.starts_with("image/")
+            )
+        });
+        if !has_image {
+            continue;
+        }
+        kept += 1;
+        if kept > keep_latest {
+            content.parts.retain(|p| {
+                !matches!(
+                    p,
+                    PlanPart::InlineData { mime_type, .. } if mime_type.starts_with("image/")
+                )
+            });
+        }
+    }
+}
+
+fn spawn_ptt_pump_thread(
+    name: &str,
+    pcm_rx: mpsc::Receiver<Vec<i16>>,
+    pcm_tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    let stop_pump = Arc::clone(stop_flag);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while !stop_pump.load(Ordering::SeqCst) {
+                match pcm_rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(chunk) => {
+                        if pcm_tx.blocking_send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .ok();
+}
+
+fn spawn_ptt_transcribe_task(
+    live_client: LiveClient,
+    http: AiHttpClient,
+    model: String,
+    mut async_pcm_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    result_tx: tokio::sync::oneshot::Sender<Result<String>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let use_live_ws = model.to_ascii_lowercase().contains("live");
+        let mut recorded_pcm: Vec<i16> = Vec::with_capacity(16_000 * 5);
+        let mut spoke = false;
+        let mut chunks_sent: usize = 0;
+
+        if !use_live_ws {
+            while let Some(chunk) = async_pcm_rx.recv().await {
+                if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
+                    spoke = true;
+                }
+                chunks_sent += 1;
+                append_pcm_capped(&mut recorded_pcm, &chunk);
+            }
+            if !should_transcribe_ptt(chunks_sent, spoke) || recorded_pcm.is_empty() {
+                let _ = result_tx.send(Ok(String::new()));
+                return;
+            }
+            let res = http
+                .transcribe_audio(Some(&model), &recorded_pcm, 16_000)
+                .await;
+            let _ = result_tx.send(res);
+            return;
+        }
+
+        let cfg = LiveConfig::transcribe(model);
+        let mut session = None;
+        let mut rx_closed = false;
+        let mut ws_failed = false;
+
+        // Drain audio chunks while WS handshake runs so buffered tail audio never stalls
+        // WASAPI capture and short utterances released before handshake go straight to HTTP.
+        {
+            let connect_fut = live_client.connect(cfg);
+            tokio::pin!(connect_fut);
+            let connect_deadline = tokio::time::sleep(PTT_WS_CONNECT_TIMEOUT);
+            tokio::pin!(connect_deadline);
+
+            loop {
+                tokio::select! {
+                    res = &mut connect_fut => {
+                        match res {
+                            Ok(s) => session = Some(s),
+                            Err(err) => {
+                                warn!(%err, "PTT live WS connect failed; buffering for HTTP transcribe fallback");
+                                ws_failed = true;
+                            }
+                        }
+                        break;
+                    }
+                    _ = &mut connect_deadline => {
+                        warn!("PTT live WS connect timed out; switching to HTTP transcribe fallback");
+                        ws_failed = true;
+                        break;
+                    }
+                    maybe_chunk = async_pcm_rx.recv() => {
+                        match maybe_chunk {
+                            Some(chunk) => {
+                                if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
+                                    spoke = true;
+                                }
+                                chunks_sent += 1;
+                                append_pcm_capped(&mut recorded_pcm, &chunk);
+                            }
+                            None => {
+                                rx_closed = true;
+                                ws_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(sess) = session.as_ref()
+            && !recorded_pcm.is_empty()
+        {
+            for slice in recorded_pcm.chunks(512) {
+                if let Err(err) = sess.send_audio_pcm16(slice, 16_000).await {
+                    warn!(%err, "PTT live buffered flush failed; switching to HTTP fallback");
+                    ws_failed = true;
+                    if let Some(s) = session.take() {
+                        let _ = s.close().await;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let mut final_transcript = String::new();
+        let mut interim_transcript = String::new();
+        let mut stream_end_deadline: Option<Instant> = None;
+
+        loop {
+            if session.is_none() {
+                if !rx_closed {
+                    // Drain remaining mic audio while key is held so HTTP fallback gets the full phrase.
+                    while let Some(chunk) = async_pcm_rx.recv().await {
+                        if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
+                            spoke = true;
+                        }
+                        chunks_sent += 1;
+                        append_pcm_capped(&mut recorded_pcm, &chunk);
+                    }
+                }
+                break;
+            }
+
+            let sess = session.as_ref().expect("checked Some above");
+            tokio::select! {
+                maybe_chunk = async_pcm_rx.recv(), if !rx_closed => {
+                    match maybe_chunk {
+                        Some(chunk) => {
+                            if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
+                                spoke = true;
+                            }
+                            chunks_sent += 1;
+                            append_pcm_capped(&mut recorded_pcm, &chunk);
+                            if let Err(err) = sess.send_audio_pcm16(&chunk, 16_000).await {
+                                warn!(%err, "PTT live send_audio_pcm16 failed; switching to HTTP fallback");
+                                ws_failed = true;
+                                if let Some(s) = session.take() {
+                                    let _ = s.close().await;
+                                }
+                            }
+                        }
+                        None => {
+                            rx_closed = true;
+                            if !should_transcribe_ptt(chunks_sent, spoke) {
+                                break;
+                            }
+                            // Trailing silence helps live VAD commit final syllables quickly.
+                            let _ = sess
+                                .send_audio_pcm16(&vec![0i16; PTT_TAIL_SILENCE_SAMPLES], 16_000)
+                                .await;
+                            if let Err(err) = sess.send_audio_stream_end().await {
+                                warn!(%err, "PTT live send_audio_stream_end failed; switching to HTTP fallback");
+                                ws_failed = true;
+                                if let Some(s) = session.take() {
+                                    let _ = s.close().await;
+                                }
+                            } else {
+                                stream_end_deadline = Some(Instant::now() + PTT_STREAM_END_TIMEOUT);
+                            }
+                        }
+                    }
+                }
+                ev = sess.next_event() => {
+                    match ev {
+                        Ok(Some(LiveEvent::InterimInputTranscript(t))) => {
+                            interim_transcript = t;
+                        }
+                        Ok(Some(LiveEvent::InputTranscript(t))) => {
+                            final_transcript = t;
+                        }
+                        Ok(Some(LiveEvent::GenerationComplete | LiveEvent::TurnComplete)) => {
+                            break;
+                        }
+                        Ok(Some(LiveEvent::Error(e))) => {
+                            warn!(err = %e, "PTT live event error; switching to HTTP fallback");
+                            ws_failed = true;
+                            if let Some(s) = session.take() {
+                                let _ = s.close().await;
+                            }
+                            if rx_closed {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = session.take();
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(%err, "PTT live recv error; switching to HTTP fallback");
+                            ws_failed = true;
+                            if let Some(s) = session.take() {
+                                let _ = s.close().await;
+                            }
+                            if rx_closed {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = stream_end_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if stream_end_deadline.is_some() => {
+                    let has_transcript = !final_transcript.trim().is_empty()
+                        || !interim_transcript.trim().is_empty();
+                    debug!(
+                        chunks_sent,
+                        spoke,
+                        has_transcript,
+                        "PTT stream_end wait timed out"
+                    );
+                    if !has_transcript {
+                        ws_failed = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(s) = session {
+            let _ = s.close().await;
+        }
+
+        let transcript = pick_ptt_transcript(final_transcript, interim_transcript);
+        if !transcript.trim().is_empty() {
+            let _ = result_tx.send(Ok(transcript));
+            return;
+        }
+
+        if should_transcribe_ptt(chunks_sent, spoke) && !recorded_pcm.is_empty() {
+            debug!(
+                chunks_sent,
+                spoke,
+                ws_failed,
+                samples = recorded_pcm.len(),
+                "PTT falling back to HTTP transcribe_audio"
+            );
+            let res = http
+                .transcribe_audio(Some("gemini-transcribe-1"), &recorded_pcm, 16_000)
+                .await;
+            let _ = result_tx.send(res);
+            return;
+        }
+
+        let _ = result_tx.send(Ok(String::new()));
+    })
 }
 
 fn action_target_label(action: &DesktopAction) -> Option<String> {
@@ -2310,8 +2461,16 @@ fn action_target_rect(action: &DesktopAction) -> Option<RectPx> {
     }
 }
 
-fn should_wait_for_stt_end(chunks_sent: usize, spoke: bool) -> bool {
-    chunks_sent > 0 && spoke
+fn should_transcribe_ptt(chunks_sent: usize, spoke: bool) -> bool {
+    chunks_sent > 0 && (spoke || chunks_sent >= 12)
+}
+
+fn pick_ptt_transcript(final_transcript: String, interim_transcript: String) -> String {
+    if !final_transcript.trim().is_empty() {
+        final_transcript
+    } else {
+        interim_transcript
+    }
 }
 
 #[cfg(test)]
@@ -2332,11 +2491,50 @@ mod tests {
     }
 
     #[test]
-    fn stt_end_wait_skips_empty_or_silent_streams() {
-        assert!(!should_wait_for_stt_end(0, false));
-        assert!(!should_wait_for_stt_end(0, true));
-        assert!(!should_wait_for_stt_end(12, false));
-        assert!(should_wait_for_stt_end(12, true));
+    fn stt_transcribe_gate_and_transcript_preference() {
+        assert!(!should_transcribe_ptt(0, false));
+        assert!(!should_transcribe_ptt(0, true));
+        assert!(!should_transcribe_ptt(6, false));
+        assert!(should_transcribe_ptt(6, true));
+        assert!(should_transcribe_ptt(12, false));
+        assert!(should_transcribe_ptt(12, true));
+
+        assert_eq!(
+            pick_ptt_transcript("Mở Notepad".to_string(), "Mở".to_string()),
+            "Mở Notepad"
+        );
+        assert_eq!(
+            pick_ptt_transcript("   ".to_string(), "Mở".to_string()),
+            "Mở"
+        );
+    }
+
+    #[test]
+    fn prune_old_plan_screenshots_keeps_only_latest_two() {
+        let mut contents = vec![
+            PlanContent::user(vec![
+                PlanPart::text("goal"),
+                PlanPart::image_jpeg(&[1, 2, 3]),
+            ]),
+            PlanContent::model(vec![]),
+            PlanContent::user(vec![PlanPart::image_jpeg(&[4, 5, 6])]),
+            PlanContent::model(vec![]),
+            PlanContent::user(vec![PlanPart::image_jpeg(&[7, 8, 9])]),
+        ];
+        prune_old_plan_screenshots(&mut contents, 2);
+        let images_left: Vec<bool> = contents
+            .iter()
+            .filter(|c| c.role == "user")
+            .map(|c| {
+                c.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        PlanPart::InlineData { mime_type, .. } if mime_type.starts_with("image/")
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(images_left, vec![false, true, true]);
     }
 
     #[test]
