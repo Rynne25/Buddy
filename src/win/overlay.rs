@@ -45,27 +45,41 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::Shell::{
+    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_READONLY, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GWLP_USERDATA, HMENU, HWND_TOPMOST,
-    HTCAPTION, IDC_ARROW, IsChild, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
+    AppendMenuW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GWLP_USERDATA, HMENU, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IsChild, IsWindow,
+    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOVE, WM_NCCREATE,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -200,10 +214,22 @@ const WM_APP_WAKE: u32 = WM_APP + 1;
 const WM_APP_QUIT: u32 = WM_APP + 2;
 const WM_APP_SHEET_SUBMIT: u32 = WM_APP + 3;
 const WM_APP_SHEET_CANCEL: u32 = WM_APP + 4;
+const WM_APP_TRAY: u32 = WM_APP + 5;
 const ANIM_TIMER_ID: usize = 1;
 const ANIM_INTERVAL_MS: u32 = 16;
 const PULSE_DURATION: Duration = Duration::from_millis(360);
 const MARK_ARRIVE_DURATION: Duration = Duration::from_millis(500);
+
+const TRAY_ICON_ID: u32 = 1001;
+
+const IDM_TRAY_HEADER: usize = 4001;
+const IDM_TRAY_ASK: usize = 4002;
+const IDM_TRAY_PTT: usize = 4003;
+const IDM_TRAY_LIVE: usize = 4004;
+const IDM_TRAY_STOP: usize = 4005;
+const IDM_TRAY_SETTINGS: usize = 4006;
+const IDM_TRAY_RESET_BAR: usize = 4007;
+const IDM_TRAY_QUIT: usize = 4008;
 
 const BAR_W_DIP: f32 = 594.0;
 const BAR_H_DIP: f32 = 46.0;
@@ -230,6 +256,7 @@ const SHEET_EDIT: usize = 3002;
 const SHEET_REPLY_BOX: usize = 3003;
 const SHEET_SEND: usize = 3004;
 const SHEET_CLOSE: usize = 3005;
+const SHEET_COPY: usize = 3006;
 
 // Deep-navy palette aligned with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
 const SET_BG_COLOR: u32 = 0x003A_1C10; // #101c3a surface-bottom
@@ -250,6 +277,7 @@ pub enum UiCommand {
     ToggleLive,
     StartPtt,
     StopAll,
+    QuitApp,
     OpenSettings,
     SubmitText(String),
     SaveConfig(Box<BuddyConfig>),
@@ -645,6 +673,7 @@ struct SheetCtrls {
     reply_box: HWND,
     send_btn: HWND,
     close_btn: HWND,
+    copy_btn: HWND,
     bg_brush: HBRUSH,
     panel_brush: HBRUSH,
     ui_font: HFONT,
@@ -718,6 +747,7 @@ fn run_overlay_thread(
 
     app.render_bar();
     app.render_overlay();
+    app.register_tray_icon();
 
     let mut msg = MSG::default();
     loop {
@@ -770,6 +800,7 @@ fn run_overlay_thread(
         }
     }
 
+    app.remove_tray_icon();
     app.stop_anim_timer();
     if let Some(sh) = app.sheet.take() {
         unsafe {
@@ -1069,6 +1100,7 @@ impl OverlayApp {
         }
         if need_bar {
             self.render_bar();
+            self.update_tray_tooltip();
         }
     }
 
@@ -1928,15 +1960,17 @@ impl OverlayApp {
         let pad = px(14.0);
         let header_h = px(22.0);
         let close_w = px(62.0);
+        let copy_w = px(62.0);
         let top_y = px(10.0);
         let inner_w = w - pad * 2;
         unsafe {
+            let title_w = (inner_w - close_w - copy_w - px(16.0)).max(px(120.0));
             let _ = SetWindowPos(
                 sh.title,
                 None,
                 pad,
                 top_y,
-                inner_w - close_w - px(8.0),
+                title_w,
                 header_h,
                 SWP_NOACTIVATE,
             );
@@ -1946,6 +1980,15 @@ impl OverlayApp {
                 w - pad - close_w,
                 top_y - px(1.0),
                 close_w,
+                px(24.0),
+                SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                sh.copy_btn,
+                None,
+                w - pad - close_w - px(8.0) - copy_w,
+                top_y - px(1.0),
+                copy_w,
                 px(24.0),
                 SWP_NOACTIVATE,
             );
@@ -1973,6 +2016,7 @@ impl OverlayApp {
                         SWP_NOACTIVATE,
                     );
                     let _ = ShowWindow(sh.reply_box, SW_HIDE);
+                    let _ = ShowWindow(sh.copy_btn, SW_HIDE);
                     let _ = ShowWindow(sh.edit, SW_SHOW);
                     let _ = ShowWindow(sh.send_btn, SW_SHOW);
                 }
@@ -1990,6 +2034,7 @@ impl OverlayApp {
                     let _ = ShowWindow(sh.edit, SW_HIDE);
                     let _ = ShowWindow(sh.send_btn, SW_HIDE);
                     let _ = ShowWindow(sh.reply_box, SW_SHOW);
+                    let _ = ShowWindow(sh.copy_btn, SW_SHOW);
                 }
                 SheetMode::Hidden => {}
             }
@@ -2103,6 +2148,51 @@ impl OverlayApp {
         }
     }
 
+    fn copy_reply_to_clipboard(&mut self) {
+        let text = self
+            .sheet
+            .as_ref()
+            .map(|sh| read_window_text(sh.reply_box))
+            .unwrap_or_default();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        let wide = to_wide(trimmed);
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        let copied_ok = unsafe {
+            if OpenClipboard(None).is_ok() {
+                let _ = EmptyClipboard();
+                if let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                    let ptr = GlobalLock(hglobal);
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast(), wide.len());
+                        let _ = GlobalUnlock(hglobal);
+                        let set_res = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(hglobal.0)));
+                        let _ = CloseClipboard();
+                        set_res.is_ok()
+                    } else {
+                        let _ = CloseClipboard();
+                        false
+                    }
+                } else {
+                    let _ = CloseClipboard();
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if copied_ok && let Some(sh) = &self.sheet {
+            unsafe {
+                let _ = SetWindowTextW(sh.copy_btn, PCWSTR(to_wide("Copied!").as_ptr()));
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(sh.hwnd), None, true);
+            }
+        }
+    }
+
     fn reposition_sheet(&mut self) {
         let Some(mode) = self.sheet.as_ref().map(|sh| sh.mode) else {
             return;
@@ -2128,6 +2218,119 @@ impl OverlayApp {
                     SWP_NOACTIVATE,
                 );
             }
+        }
+    }
+
+    fn reset_bar_position(&mut self) {
+        let bar_w = (BAR_W_DIP * self.scale).round() as i32;
+        let bar_h = (BAR_H_DIP * self.scale).round() as i32;
+        let mut work = RECT::default();
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut _ as *mut _),
+                Default::default(),
+            )
+        };
+        let bar_x = work.left + ((work.right - work.left) - bar_w) / 2;
+        let bar_y = work.top + (12.0 * self.scale).round() as i32;
+        unsafe {
+            let _ = SetWindowPos(
+                self.bar_hwnd,
+                Some(HWND_TOPMOST),
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                SWP_NOACTIVATE,
+            );
+        }
+        self.reposition_sheet();
+    }
+
+    fn register_tray_icon(&self) {
+        let tooltip = format!("Buddy (Mode={:?})", self.state.control_mode);
+        let wide_tip = to_wide(&tooltip);
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.bar_hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            ..Default::default()
+        };
+        let copy_len = wide_tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&wide_tip[..copy_len]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
+    fn update_tray_tooltip(&self) {
+        let tooltip = format!(
+            "Buddy (Mode={:?}, State={:?})",
+            self.state.control_mode, self.state.orch_state
+        );
+        let wide_tip = to_wide(&tooltip);
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.bar_hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        let copy_len = wide_tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&wide_tip[..copy_len]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn remove_tray_icon(&self) {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.bar_hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
+    fn show_tray_popup_menu(&self) {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let mut pt = POINT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+
+        let header_text = format!("Buddy v{} - {:?}", env!("CARGO_PKG_VERSION"), self.state.control_mode);
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_TRAY_HEADER, PCWSTR(to_wide(&header_text).as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_ASK, PCWSTR(to_wide("Ask Buddy...").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_PTT, PCWSTR(to_wide("Push-to-Talk (Ctrl+Space)").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_LIVE, PCWSTR(to_wide("Toggle Live (Ctrl+Shift+Space)").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_STOP, PCWSTR(to_wide("Stop / Esc").as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, PCWSTR(to_wide("Settings...").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_RESET_BAR, PCWSTR(to_wide("Center Bar").as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, PCWSTR(to_wide("Quit Buddy").as_ptr()));
+
+            let _ = SetForegroundWindow(self.bar_hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.bar_hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
         }
     }
 }
@@ -2280,6 +2483,14 @@ unsafe extern "system" fn bar_wndproc(
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let hit = app.bar_buttons.iter().position(|b| {
@@ -2288,6 +2499,51 @@ unsafe extern "system" fn bar_wndproc(
                 if hit != app.state.hovered_bar_btn {
                     app.state.hovered_bar_btn = hit;
                     app.render_bar();
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                if app.state.hovered_bar_btn.is_some() {
+                    app.state.hovered_bar_btn = None;
+                    app.render_bar();
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                app.show_tray_popup_menu();
+                return LRESULT(0);
+            }
+            WM_APP_TRAY => {
+                let evt = (lparam.0 & 0xFFFF) as u32;
+                match evt {
+                    WM_LBUTTONUP => {
+                        app.toggle_ask_sheet();
+                    }
+                    WM_RBUTTONUP => {
+                        app.show_tray_popup_menu();
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_COMMAND => {
+                match wparam.0 & 0xFFFF {
+                    IDM_TRAY_ASK => app.toggle_ask_sheet(),
+                    IDM_TRAY_PTT => {
+                        let _ = app.cmd_tx.send(UiCommand::StartPtt);
+                    }
+                    IDM_TRAY_LIVE => {
+                        let _ = app.cmd_tx.send(UiCommand::ToggleLive);
+                    }
+                    IDM_TRAY_STOP => {
+                        let _ = app.cmd_tx.send(UiCommand::StopAll);
+                    }
+                    IDM_TRAY_SETTINGS => app.open_or_show_settings(),
+                    IDM_TRAY_RESET_BAR => app.reset_bar_position(),
+                    IDM_TRAY_QUIT => {
+                        let _ = app.cmd_tx.send(UiCommand::QuitApp);
+                    }
+                    _ => {}
                 }
                 return LRESULT(0);
             }
@@ -2459,6 +2715,19 @@ fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtrls> {
         SHEET_CLOSE,
     );
 
+    let copy_btn = add_owner_button(
+        hwnd,
+        "Copy",
+        UiRect {
+            x: win_w - px(146.0),
+            y: px(9.0),
+            w: px(62.0),
+            h: px(24.0),
+        },
+        ui_font,
+        SHEET_COPY,
+    );
+
     Ok(SheetCtrls {
         hwnd,
         title,
@@ -2466,6 +2735,7 @@ fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtrls> {
         reply_box,
         send_btn,
         close_btn,
+        copy_btn,
         bg_brush,
         panel_brush,
         ui_font,
@@ -2507,6 +2777,7 @@ unsafe extern "system" fn sheet_wndproc(
             match wparam.0 & 0xFFFF {
                 SHEET_SEND => app.submit_ask_sheet(),
                 SHEET_CLOSE => app.hide_sheet(true),
+                SHEET_COPY => app.copy_reply_to_clipboard(),
                 _ => {}
             }
             LRESULT(0)
@@ -2536,6 +2807,8 @@ unsafe extern "system" fn sheet_wndproc(
             let text = if let Some(sh) = &app.sheet {
                 if dis.CtlID as usize == SHEET_SEND {
                     "Send".to_string()
+                } else if dis.CtlID as usize == SHEET_COPY {
+                    read_window_text(sh.copy_btn)
                 } else {
                     read_window_text(sh.close_btn)
                 }
@@ -3210,5 +3483,13 @@ mod tests {
             OrchestratorState::Idle,
             "I checked your browser tab and cleared the search box as requested."
         ));
+    }
+
+    #[test]
+    fn ui_command_quit_app_and_tray_constants_defined() {
+        let cmd = UiCommand::QuitApp;
+        assert!(matches!(cmd, UiCommand::QuitApp));
+        assert_eq!(TRAY_ICON_ID, 1001);
+        assert_eq!(SHEET_COPY, 3006);
     }
 }

@@ -17,12 +17,13 @@ use crate::config::{audit_log_path, load_config, save_config};
 use crate::fast_path::{FastCommand, FastPathContext, parse as parse_fast_path};
 use crate::safety::{
     ApprovalStore, DEFAULT_REVIEW_TIMEOUT_MS, HeldTracker, SafetyGate, classify_risk,
-    escape_visible, is_benign_clear_label, is_benign_ui_nav_label, is_file_manager,
-    is_mail_client, is_messenger, is_terminal_or_ide, run_ps_cmdlet,
+    escape_visible, is_benign_clear_label, is_benign_search_submit_label, is_benign_ui_nav_label,
+    is_file_manager, is_mail_client, is_messenger, is_terminal_or_ide, run_ps_cmdlet,
 };
 use crate::types::{
     AxNode, BuddyConfig, BuddyError, DesktopAction, OrchestratorState, Origin, RectPx, Result,
     ReviewDecision, ReviewRequest, RiskCategory, SafetyPreset, ScreenFrame, TaintState, Verdict,
+    VoiceMode,
 };
 use crate::win::audio::{AudioCapture, AudioDeviceInfo, AudioPlayer, list_audio_devices, rms_energy};
 use crate::win::capture::{ScreenCapture, capture_monitor_gdi_fallback};
@@ -87,7 +88,7 @@ pub struct Orchestrator {
     monitor: InputMonitor,
     capture: Option<ScreenCapture>,
     uia: UiaClient,
-    audio_player: Option<AudioPlayer>,
+    audio_player: Option<Arc<AudioPlayer>>,
     audit: Option<AuditLog>,
     approvals: ApprovalStore,
     safety_held: HeldTracker,
@@ -103,6 +104,7 @@ pub struct Orchestrator {
     last_live_speech_at: Instant,
     fxsound_active: bool,
     status_note: String,
+    quit_requested: bool,
 }
 
 struct PttHandle {
@@ -176,7 +178,7 @@ impl Orchestrator {
                 None
             }
         };
-        let audio_player = Some(AudioPlayer::new(config.speaker_device_name.clone()));
+        let audio_player = Some(Arc::new(AudioPlayer::new(config.speaker_device_name.clone())));
 
         let audit = if config.audit_log_enabled {
             match AuditLog::open(audit_log_path()) {
@@ -239,16 +241,17 @@ impl Orchestrator {
             last_live_speech_at: Instant::now(),
             fxsound_active,
             status_note,
+            quit_requested: false,
         })
     }
 
-    /// Runs the main event loop until Ctrl+C or fatal exit.
+    /// Runs the main event loop until Ctrl+C, tray Quit, or fatal exit.
     pub async fn run(&mut self) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         let mut frame_timer = tokio::time::interval(Duration::from_secs(1));
         let mut shutdown = std::pin::pin!(tokio::signal::ctrl_c());
 
-        loop {
+        while !self.quit_requested {
             tokio::select! {
                 _ = &mut shutdown => {
                     info!("Ctrl+C received; shutting down Buddy");
@@ -341,6 +344,11 @@ impl Orchestrator {
                     while self.ui_rx.try_recv().is_ok() {}
                     return;
                 }
+                UiCommand::QuitApp => {
+                    self.emergency_stop("tray_quit").await;
+                    self.quit_requested = true;
+                    return;
+                }
                 UiCommand::OpenSettings => {
                     self.overlay.open_settings();
                 }
@@ -371,7 +379,7 @@ impl Orchestrator {
                     }
                     if new_cfg.speaker_device_name != prev_speaker {
                         self.audio_player =
-                            Some(AudioPlayer::new(new_cfg.speaker_device_name.clone()));
+                            Some(Arc::new(AudioPlayer::new(new_cfg.speaker_device_name.clone())));
                     }
                     let (_, spk_list) = list_audio_devices();
                     self.fxsound_active = effective_speaker_is_fxsound(
@@ -778,7 +786,13 @@ impl Orchestrator {
             && let Some(summary) = action_text_summary(&action)
             && classify_risk(&summary) == RiskCategory::None
         {
-            decider_risk = self.query_decider_risk(&summary, &active_app).await;
+            let use_frame = matches!(
+                action,
+                DesktopAction::Click { .. } | DesktopAction::DoubleClick { .. }
+            );
+            decider_risk = self
+                .query_decider_risk(&summary, &active_app, use_frame)
+                .await;
         }
 
         let verdict = SafetyGate::evaluate(
@@ -868,21 +882,95 @@ impl Orchestrator {
                                 if let Ok(mut g) = self.pending_consent.lock() {
                                     *g = Some(ReviewDecision::Stop);
                                 }
-                            } else {
-                                let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
-                                for c in ui_cmds {
-                                    if matches!(c, UiCommand::StopAll) {
-                                        if let Ok(mut g) = self.pending_consent.lock() {
-                                            *g = Some(ReviewDecision::Stop);
-                                        }
-                                        break;
+                                continue;
+                            }
+                            let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
+                            for c in ui_cmds {
+                                if matches!(c, UiCommand::StopAll) {
+                                    if let Ok(mut g) = self.pending_consent.lock() {
+                                        *g = Some(ReviewDecision::Stop);
                                     }
+                                    self.cancel_flag.store(true, Ordering::SeqCst);
+                                } else {
                                     self.deferred_ui_cmds.push_back(c);
                                 }
                             }
+                            let hks = self.monitor.hotkey_events();
+                            for ev in hks {
+                                match ev {
+                                    HotkeyEvent::PttDown => {
+                                        if self.config.voice_mode == VoiceMode::PushToTalk
+                                            && self.ptt_session.is_none()
+                                            && self.pending_ptt.is_none()
+                                        {
+                                            let _ = self.start_ptt_consent();
+                                        }
+                                    }
+                                    HotkeyEvent::PttUp => {
+                                        if self.ptt_session.is_some() {
+                                            self.begin_finish_ptt();
+                                        }
+                                    }
+                                    HotkeyEvent::LiveToggle => {}
+                                }
+                            }
+                            if self
+                                .ptt_session
+                                .as_ref()
+                                .is_some_and(|p| p.forward_task.is_finished())
+                            {
+                                self.begin_finish_ptt();
+                            }
+                            if let Some(mut pending) = self.pending_ptt.take() {
+                                match pending.result_rx.try_recv() {
+                                    Ok(Ok(text)) if !text.trim().is_empty() => {
+                                        if let Some(cmd) = crate::fast_path::match_fast_command(
+                                            &text,
+                                            self.config.control_mode,
+                                        ) {
+                                            match cmd {
+                                                FastCommand::ConsentAllow if spoken_allowed => {
+                                                    if let Ok(mut g) = self.pending_consent.lock() {
+                                                        *g = Some(ReviewDecision::Allow);
+                                                    }
+                                                }
+                                                FastCommand::ConsentDeny => {
+                                                    if let Ok(mut g) = self.pending_consent.lock() {
+                                                        *g = Some(ReviewDecision::Deny(
+                                                            "spoken_deny".into(),
+                                                        ));
+                                                    }
+                                                }
+                                                FastCommand::Action(DesktopAction::Stop) => {
+                                                    if let Ok(mut g) = self.pending_consent.lock() {
+                                                        *g = Some(ReviewDecision::Stop);
+                                                    }
+                                                    self.cancel_flag.store(true, Ordering::SeqCst);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                        self.set_state(
+                                            OrchestratorState::Reviewing,
+                                            format!("Review: {category:?}"),
+                                        );
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                                        if Instant::now() >= pending.deadline {
+                                            pending.forward_task.abort();
+                                        } else {
+                                            self.pending_ptt = Some(pending);
+                                        }
+                                    }
+                                }
+                            }
+                            self.pump_live_during_modal(spoken_allowed);
                         }
                     }
                 };
+                self.abort_ptt();
 
                 match decision {
                     ReviewDecision::Allow => {
@@ -1108,6 +1196,7 @@ impl Orchestrator {
         &self,
         action_summary: &str,
         active_app: &str,
+        include_frame: bool,
     ) -> Option<RiskCategory> {
         let mut questions = BTreeMap::new();
         questions.insert(
@@ -1128,7 +1217,7 @@ impl Orchestrator {
         let mut input = vec![DecisionInput::text(format!(
             "Active app: {active_app}\nProposed action: {action_summary}"
         ))];
-        if let Some(frame) = &self.last_frame {
+        if include_frame && let Some(frame) = &self.last_frame {
             input.push(DecisionInput::image_jpeg(&frame.jpeg));
         }
         let req = DecisionRequest {
@@ -1163,6 +1252,173 @@ impl Orchestrator {
             };
         }
         None
+    }
+
+    fn start_ptt_consent(&mut self) -> Result<()> {
+        if self.ptt_session.is_some() || self.pending_ptt.is_some() {
+            return Ok(());
+        }
+        let (capture, pcm_rx) =
+            AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
+        self.overlay.set_mic_level_source(Some(capture.mic_level_handle()));
+        let (pcm_tx, mut async_pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(PTT_CHANNEL_CAP);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let live_client = self.live_client.clone();
+        let model = self.config.model_transcribe.clone();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+
+        let forward_task = tokio::spawn(async move {
+            let cfg = LiveConfig::transcribe(model);
+            let session = match live_client.connect(cfg).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = result_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let mut transcript = String::new();
+            let mut spoke = false;
+            let mut chunks_sent: usize = 0;
+            let mut rx_closed = false;
+            let mut stream_end_deadline: Option<Instant> = None;
+            loop {
+                tokio::select! {
+                    maybe_chunk = async_pcm_rx.recv(), if !rx_closed => {
+                        match maybe_chunk {
+                            Some(chunk) => {
+                                if rms_energy(&chunk) >= PTT_RMS_SPEECH_THRESHOLD {
+                                    spoke = true;
+                                }
+                                chunks_sent += 1;
+                                if let Err(err) = session.send_audio_pcm16(&chunk, 16_000).await {
+                                    let _ = result_tx.send(Err(err));
+                                    return;
+                                }
+                            }
+                            None => {
+                                rx_closed = true;
+                                if !should_wait_for_stt_end(chunks_sent, spoke) {
+                                    break;
+                                }
+                                if let Err(err) = session.send_audio_stream_end().await {
+                                    let _ = result_tx.send(Err(err));
+                                    return;
+                                }
+                                stream_end_deadline = Some(Instant::now() + PTT_STREAM_END_TIMEOUT);
+                            }
+                        }
+                    }
+                    ev = session.next_event() => {
+                        match ev {
+                            Ok(Some(LiveEvent::InterimInputTranscript(t))) => {
+                                transcript = t;
+                            }
+                            Ok(Some(LiveEvent::InputTranscript(t))) => {
+                                transcript = t;
+                            }
+                            Ok(Some(LiveEvent::GenerationComplete)) | Ok(None) => break,
+                            Ok(Some(LiveEvent::Error(e))) => {
+                                let _ = result_tx.send(Err(BuddyError::Ai(e)));
+                                return;
+                            }
+                            Err(err) => {
+                                let _ = result_tx.send(Err(err));
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = async {
+                        if let Some(deadline) = stream_end_deadline {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if stream_end_deadline.is_some() => {
+                        break;
+                    }
+                }
+            }
+            let _ = session.close().await;
+            let out = if spoke && !transcript.trim().is_empty() {
+                transcript
+            } else {
+                String::new()
+            };
+            let _ = result_tx.send(Ok(out));
+        });
+
+        let stop_pump = Arc::clone(&stop_flag);
+        let pcm_tx_pump = pcm_tx.clone();
+        std::thread::Builder::new()
+            .name("buddy-ptt-consent-pump".into())
+            .spawn(move || {
+                while !stop_pump.load(Ordering::SeqCst) {
+                    match pcm_rx.recv_timeout(Duration::from_millis(40)) {
+                        Ok(chunk) => {
+                            if pcm_tx_pump.blocking_send(chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+
+        self.ptt_session = Some(PttHandle {
+            capture,
+            pcm_tx,
+            result_rx,
+            stop_flag,
+            forward_task,
+        });
+        Ok(())
+    }
+
+    fn pump_live_during_modal(&mut self, spoken_allowed: bool) {
+        let Some(live) = &mut self.live_session else {
+            return;
+        };
+        while let Ok(ev) = live.event_rx.try_recv() {
+            if let LiveEvent::InputTranscript(text) = ev {
+                self.last_live_speech_at = Instant::now();
+                let norm = crate::safety::normalize_vi_en(&text);
+                let trimmed = norm
+                    .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+                    .trim();
+                if matches!(trimmed, "dung" | "stop" | "thoi" | "huy" | "cancel") {
+                    if let Ok(mut g) = self.pending_consent.lock() {
+                        *g = Some(ReviewDecision::Stop);
+                    }
+                    self.cancel_flag.store(true, Ordering::SeqCst);
+                } else if let Some(cmd) =
+                    crate::fast_path::match_fast_command(&text, self.config.control_mode)
+                {
+                    match cmd {
+                        FastCommand::ConsentAllow if spoken_allowed => {
+                            if let Ok(mut g) = self.pending_consent.lock() {
+                                *g = Some(ReviewDecision::Allow);
+                            }
+                        }
+                        FastCommand::ConsentDeny => {
+                            if let Ok(mut g) = self.pending_consent.lock() {
+                                *g = Some(ReviewDecision::Deny("spoken_deny".into()));
+                            }
+                        }
+                        FastCommand::Action(DesktopAction::Stop) => {
+                            if let Ok(mut g) = self.pending_consent.lock() {
+                                *g = Some(ReviewDecision::Stop);
+                            }
+                            self.cancel_flag.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     fn abort_ptt(&mut self) {
@@ -1615,11 +1871,43 @@ impl Orchestrator {
         }
     }
 
-    async fn speak_tts(&self, text: &str) {
-        let Some(player) = &self.audio_player else {
+    async fn speak_tts(&mut self, text: &str) {
+        let Some(player) = self.audio_player.clone() else {
             return;
         };
-        match self.http.synthesize_speech(text, Some(FALLBACK_TTS_VOICE)).await {
+        if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
+            return;
+        }
+        let http = self.http.clone();
+        let synth = http.synthesize_speech(text, Some(FALLBACK_TTS_VOICE));
+        tokio::pin!(synth);
+        let res = loop {
+            tokio::select! {
+                r = &mut synth => break r,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if self.cancel_flag.load(Ordering::SeqCst) || self.monitor.escape_kill_triggered() {
+                        self.emergency_stop("cancelled_in_tts").await;
+                        return;
+                    }
+                    let ui_cmds: Vec<UiCommand> = self.ui_rx.try_iter().collect();
+                    for c in ui_cmds {
+                        if matches!(c, UiCommand::StopAll) {
+                            self.emergency_stop("ui_stop_in_tts").await;
+                            while self.ui_rx.try_recv().is_ok() {}
+                            return;
+                        }
+                        self.deferred_ui_cmds.push_back(c);
+                    }
+                }
+            }
+        };
+        if self.cancel_flag.load(Ordering::SeqCst)
+            || self.monitor.escape_kill_triggered()
+            || self.state == OrchestratorState::Stopped
+        {
+            return;
+        }
+        match res {
             Ok(audio) => {
                 player.push_pcm16(&audio.pcm16, audio.sample_rate);
             }
@@ -1756,8 +2044,12 @@ fn is_safe_edit_or_nav_keypress(keys: &[String]) -> bool {
     let shift = has("shift");
     let alt = has("alt");
     let win = has("win");
-    if win || has("f4") || has("delete") || has("w") || has("q") {
+    if win || has("f4") || has("w") || has("q") {
         return false;
+    }
+    if has("delete") {
+        // Ctrl+Delete deletes the next word inside text boxes; keep plain/Shift+Delete gated.
+        return ctrl && !shift && !alt && norm.len() == 2;
     }
     if ctrl && !alt && !shift && norm.len() == 2 {
         return norm.iter().any(|k| {
@@ -1771,6 +2063,7 @@ fn is_safe_edit_or_nav_keypress(keys: &[String]) -> bool {
                     | "t"
                     | "r"
                     | "backspace"
+                    | "delete"
                     | "home"
                     | "end"
                     | "tab"
@@ -1834,12 +2127,17 @@ fn should_skip_decider(action: &DesktopAction, active_app: &str) -> bool {
         | DesktopAction::ReleaseAll
         | DesktopAction::Stop => true,
         DesktopAction::OpenApp { name } => is_benign_consumer_app(name),
+        DesktopAction::OpenUrl { url } => {
+            crate::safety::validate_url(url).is_ok()
+                && crate::safety::classify_risk(url) == RiskCategory::None
+        }
         DesktopAction::Click { target_name, .. }
         | DesktopAction::DoubleClick { target_name, .. } => {
-            target_name
-                .as_deref()
-                .is_some_and(|n| is_benign_clear_label(n) || is_benign_ui_nav_label(n))
-                && !is_file_manager(active_app)
+            target_name.as_deref().is_some_and(|n| {
+                is_benign_clear_label(n)
+                    || is_benign_ui_nav_label(n)
+                    || is_benign_search_submit_label(n)
+            }) && !is_file_manager(active_app)
                 && !is_mail_client(active_app)
                 && !is_messenger(active_app)
         }
@@ -1885,6 +2183,10 @@ fn action_text_summary(action: &DesktopAction) -> Option<String> {
         DesktopAction::FocusWindow { title_or_app } => Some(format!("focus {title_or_app}")),
         DesktopAction::KeyPress { keys } => Some(format!("press {}", keys.join("+"))),
         DesktopAction::Click {
+            target_name: Some(name),
+            ..
+        }
+        | DesktopAction::DoubleClick {
             target_name: Some(name),
             ..
         } => Some(format!("click {name}")),
@@ -2091,7 +2393,24 @@ mod tests {
         let open_url = DesktopAction::OpenUrl {
             url: "https://youtube.com".to_string(),
         };
-        assert!(!should_skip_decider(&open_url, "chrome.exe"));
+        assert!(should_skip_decider(&open_url, "chrome.exe"));
+        let risky_url = DesktopAction::OpenUrl {
+            url: "https://account.bank.com/delete-account".to_string(),
+        };
+        assert!(!should_skip_decider(&risky_url, "chrome.exe"));
+        let ctrl_del = DesktopAction::KeyPress {
+            keys: vec!["ctrl".to_string(), "delete".to_string()],
+        };
+        assert!(should_skip_decider(&ctrl_del, "chrome.exe"));
+        assert!(!should_skip_decider(&ctrl_del, "explorer.exe"));
+        let submit_search = DesktopAction::Click {
+            x: 10,
+            y: 10,
+            button: crate::types::MouseButton::Left,
+            target_name: Some("Gửi tìm kiếm".to_string()),
+        };
+        assert!(should_skip_decider(&submit_search, "chrome.exe"));
+        assert!(!should_skip_decider(&submit_search, "outlook.exe"));
     }
 
     #[test]

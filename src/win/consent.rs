@@ -18,18 +18,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+    EnableWindow, GetFocus, SetFocus, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GetForegroundWindow,
-    GetMessageW, GetScrollInfo, IsWindow, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassExW, SB_VERT, SCROLLINFO, SIF_ALL, SPI_GETWORKAREA, SW_SHOW,
+    GetMessageW, GetScrollInfo, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassExW, SB_VERT, SCROLLINFO, SIF_ALL, SPI_GETWORKAREA, SW_SHOW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN,
-    WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_KEYDOWN, WM_PAINT, WM_QUIT, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -120,9 +120,9 @@ pub fn format_review_copy(req: &ReviewRequest) -> ReviewCopy {
     };
 
     let hint = if req.spoken_allowed {
-        format!("Say \"Allow\" or \"{no_label}\" · Enter allows · Esc stops")
+        format!("Say \"Allow\" or \"{no_label}\" · Tab cycles · Esc stops")
     } else {
-        "Click Allow or press Enter · Voice can't approve this · Esc stops".to_string()
+        "Click Allow · Voice can't approve this · Tab cycles · Esc stops".to_string()
     };
 
     ReviewCopy {
@@ -493,9 +493,19 @@ pub fn show_consent_modal_with_external(
         ID_HINT,
     );
 
+    let mut stale = MSG::default();
+    while unsafe { PeekMessageW(&mut stale, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool() {}
+
     let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
-    let _ = unsafe { SetFocus(Some(state.payload_hwnd)) };
+    // Start focus on the safe way-out button (or scrollable payload when required) so an
+    // accidental Enter keypress never triggers Allow unintentionally.
+    let initial_focus = if state.gate.requires_scroll {
+        state.payload_hwnd
+    } else {
+        state.deny_hwnd
+    };
+    let _ = unsafe { SetFocus(Some(initial_focus)) };
     // Start the 400 ms click guard and 24 s deadline only after the modal is shown.
     let now = Instant::now();
     state.gate.shown_at = now;
@@ -534,15 +544,29 @@ pub fn show_consent_modal_with_external(
         if ret <= 0 {
             break;
         }
-        if msg.message == WM_KEYDOWN || msg.message == WM_CHAR {
+        if msg.message == WM_KEYDOWN {
             let vk = msg.wParam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 state.decision = Some(ReviewDecision::Stop);
                 let _ = unsafe { DestroyWindow(hwnd) };
                 break;
             }
-            if vk == VK_RETURN.0 && msg.message == WM_KEYDOWN {
-                if state.gate.try_allow(Instant::now()) {
+            if vk == VK_RETURN.0 {
+                let focused = unsafe { GetFocus() };
+                if focused == state.deny_hwnd {
+                    state.decision = Some(ReviewDecision::Deny("user_denied".into()));
+                    restore_prev_foreground(hwnd, state.prev_fg);
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    break;
+                }
+                if focused == state.stop_hwnd {
+                    state.decision = Some(ReviewDecision::Stop);
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    break;
+                }
+                if focused == state.allow_hwnd
+                    && state.gate.try_allow(Instant::now())
+                {
                     state.decision = Some(ReviewDecision::Allow);
                     restore_prev_foreground(hwnd, state.prev_fg);
                     let _ = unsafe { DestroyWindow(hwnd) };
@@ -550,6 +574,12 @@ pub fn show_consent_modal_with_external(
                 }
                 continue;
             }
+        }
+        if unsafe { IsDialogMessageW(hwnd, &msg) }.as_bool() {
+            if state.decision.is_some() {
+                break;
+            }
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -561,6 +591,7 @@ pub fn show_consent_modal_with_external(
     }
 
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_ID) };
+    while unsafe { PeekMessageW(&mut stale, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool() {}
     let decision = state
         .decision
         .take()
@@ -742,10 +773,6 @@ unsafe extern "system" fn modal_wndproc(
             state.decision = Some(ReviewDecision::Deny("closed".into()));
             restore_prev_foreground(hwnd, state.prev_fg);
             let _ = unsafe { DestroyWindow(hwnd) };
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1179,5 +1206,53 @@ mod tests {
         assert_eq!(send_copy.title, "Send or publish this?");
         assert_eq!(send_copy.no_label, "Don't send");
         assert!(send_copy.hint.contains("Say \"Allow\""));
+    }
+
+    #[test]
+    fn consecutive_modals_on_same_thread_do_not_leak_wm_quit() {
+        use std::sync::{Arc, Mutex};
+        let req1 = ReviewRequest {
+            approval_id: "id-1".into(),
+            action_verb: "click".into(),
+            target_name: "Send".into(),
+            front_app: "outlook.exe".into(),
+            payload_text: "click Send".into(),
+            category: RiskCategory::SendMessage,
+            reason: "test".into(),
+            spoken_allowed: true,
+            preview_crop: None,
+            marker_in_preview: None,
+            timeout_ms: 2_000,
+        };
+        let req2 = ReviewRequest {
+            approval_id: "id-2".into(),
+            ..req1.clone()
+        };
+
+        let slot1 = Arc::new(Mutex::new(None));
+        let s1 = Arc::clone(&slot1);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok(mut g) = s1.lock() {
+                *g = Some(ReviewDecision::Deny("first_cancelled".into()));
+            }
+        });
+        let first = show_consent_modal_with_external(&req1, Some(slot1));
+        assert_eq!(first, ReviewDecision::Deny("first_cancelled".into()));
+
+        // Second modal on the exact same OS thread must actually run for >450ms and accept spoken Allow
+        // instead of immediately popping a stale WM_QUIT and returning Deny("timeout").
+        let slot2 = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&slot2);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(550));
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(ReviewDecision::Allow);
+            }
+        });
+        let started = Instant::now();
+        let second = show_consent_modal_with_external(&req2, Some(slot2));
+        assert_eq!(second, ReviewDecision::Allow);
+        assert!(started.elapsed() >= Duration::from_millis(450));
     }
 }

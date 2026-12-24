@@ -4,8 +4,9 @@ pub mod shell;
 
 pub use approval::{ApprovalStore, ApprovalToken, DEFAULT_APPROVAL_TTL, DEFAULT_REVIEW_TIMEOUT_MS};
 pub use keywords::{
-    classify_risk, escape_visible, is_benign_clear_label, is_benign_ui_nav_label, max_risk,
-    normalize_vi_en, normalize_vi_en_pair, risk_rank, strip_invisible,
+    classify_risk, escape_visible, is_benign_clear_label, is_benign_search_submit_label,
+    is_benign_ui_nav_label, max_risk, normalize_vi_en, normalize_vi_en_pair, risk_rank,
+    strip_invisible,
 };
 pub use shell::{
     is_registry_write, is_shell_hard_deny, normalize_shell_evasion, run_ps_cmdlet,
@@ -641,7 +642,9 @@ impl SafetyGate {
                 let Some(name) = target_name.as_deref() else {
                     return (RiskCategory::None, String::new(), false);
                 };
-                let cat = if is_benign_clear_label(name)
+                let cat = if (is_benign_clear_label(name)
+                    || is_benign_ui_nav_label(name)
+                    || is_benign_search_submit_label(name))
                     && !is_file_manager(active_app)
                     && !is_mail_client(active_app)
                     && !is_messenger(active_app)

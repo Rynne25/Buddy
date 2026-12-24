@@ -106,6 +106,30 @@ pub fn parse(input: &str, ctx: &mut FastPathContext) -> Option<FastCommand> {
     parse_at(input, ctx, Instant::now())
 }
 
+/// Matches a fast-path command respecting the active control mode.
+pub fn match_fast_command(raw: &str, mode: ControlMode) -> Option<FastCommand> {
+    let mut ctx = FastPathContext::default();
+    let cmd = parse(raw, &mut ctx)?;
+    match mode {
+        ControlMode::Guide => match &cmd {
+            FastCommand::Action(act) => match act {
+                DesktopAction::Screenshot | DesktopAction::Wait { .. } | DesktopAction::Stop => {
+                    Some(cmd)
+                }
+                _ => None,
+            },
+            FastCommand::SwitchMode(_)
+            | FastCommand::ToggleLive
+            | FastCommand::Pause
+            | FastCommand::Resume
+            | FastCommand::ConsentAllow
+            | FastCommand::ConsentDeny
+            | FastCommand::ShowHelp => Some(cmd),
+        },
+        ControlMode::Smart | ControlMode::Drive => Some(cmd),
+    }
+}
+
 /// Deterministic variant of `parse` accepting an explicit timestamp for testing expiry.
 pub fn parse_at(input: &str, ctx: &mut FastPathContext, now: Instant) -> Option<FastCommand> {
     let raw = strip_invisible(input);
@@ -302,6 +326,8 @@ fn parse_shortcut_command(body: &str) -> Option<FastCommand> {
         "escape" | "esc" | "nhan esc" | "bam esc" | "nhan escape" => key_cmd(&["escape"]),
         "tab" | "nhan tab" | "bam tab" => key_cmd(&["tab"]),
         "backspace" | "xoa ky tu" | "nhan backspace" | "bam backspace" => key_cmd(&["backspace"]),
+        "delete" | "nut delete" | "nhan delete" | "bam delete" => key_cmd(&["delete"]),
+        "xoa mot tu" | "xoa tu" | "delete word" => key_cmd(&["ctrl", "backspace"]),
         "chuyen cua so" | "doi cua so" | "chuyen ung dung" | "switch window" | "switch apps" => {
             key_cmd(&["alt", "tab"])
         }
