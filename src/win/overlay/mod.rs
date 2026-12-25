@@ -55,11 +55,11 @@ pub(super) const IDM_TRAY_SETTINGS: usize = 4006;
 pub(super) const IDM_TRAY_RESET_BAR: usize = 4007;
 pub(super) const IDM_TRAY_QUIT: usize = 4008;
 
-pub(super) const BAR_W_DIP: f32 = 594.0;
+pub(super) const BAR_W_DIP: f32 = 656.0;
 pub(super) const BAR_H_DIP: f32 = 46.0;
-pub(super) const SHEET_W_DIP: f32 = 472.0;
-pub(super) const SHEET_PROMPT_H_DIP: f32 = 96.0;
-pub(super) const SHEET_REPLY_H_DIP: f32 = 160.0;
+pub(super) const SHEET_W_DIP: f32 = 500.0;
+pub(super) const SHEET_PROMPT_H_DIP: f32 = 86.0;
+pub(super) const SHEET_REPLY_H_DIP: f32 = 148.0;
 
 // Settings dialog control IDs.
 pub(super) const SET_PRESET: usize = 2001;
@@ -82,17 +82,17 @@ pub(super) const SHEET_SEND: usize = 3004;
 pub(super) const SHEET_CLOSE: usize = 3005;
 pub(super) const SHEET_COPY: usize = 3006;
 
-// Deep-navy palette aligned with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
-pub(super) const SET_BG_COLOR: u32 = 0x003A_1C10; // #101c3a surface-bottom
-pub(super) const SET_TOP_COLOR: u32 = 0x005F_3622; // #22365f surface-top
-pub(super) const SET_PANEL_COLOR: u32 = 0x002C_1004; // #04102c well
-pub(super) const SET_BORDER_COLOR: u32 = 0x005F_3622; // #22365f border
-pub(super) const SET_TEXT_COLOR: u32 = 0x00FF_FFFF; // #ffffff text
-pub(super) const SET_TEXT2_COLOR: u32 = 0x00FA_E3D3; // #d3e3fa text-2
-pub(super) const SET_ON_LIGHT_COLOR: u32 = 0x0050_230A; // #0a2350 ink on white pill
-pub(super) const SET_SKY_COLOR: u32 = 0x00FF_8B26; // #268bff sky
-pub(super) const SET_ICE_COLOR: u32 = 0x00FF_D766; // #66d7ff ice
-pub(super) const SET_AMBER_COLOR: u32 = 0x0061_C8FF; // #ffc861 warn
+// Graphite obsidian palette inspired by ITACHI (Win32 COLORREF is 0x00BBGGRR).
+pub(super) const SET_BG_COLOR: u32 = 0x000F_0D0B; // #0b0d0f graphite surface
+pub(super) const SET_TOP_COLOR: u32 = 0x001E_1915; // #15191e elevated pill
+pub(super) const SET_PANEL_COLOR: u32 = 0x000B_0907; // #07090b recessed well
+pub(super) const SET_BORDER_COLOR: u32 = 0x003A_312A; // #2a313a hairline border
+pub(super) const SET_TEXT_COLOR: u32 = 0x00F9_F6F1; // #f1f6f9 ice primary ink
+pub(super) const SET_TEXT2_COLOR: u32 = 0x00BE_B4A7; // #a7b4be mist secondary ink
+pub(super) const SET_ON_LIGHT_COLOR: u32 = 0x000F_0D0B; // #0b0d0f dark ink on ice pill
+pub(super) const SET_SKY_COLOR: u32 = 0x00ED_DB80; // #80dbed optical signal cyan
+pub(super) const SET_ICE_COLOR: u32 = 0x00ED_DB80; // #80dbed accent cyan
+pub(super) const SET_AMBER_COLOR: u32 = 0x005C_B8F5; // #f5b85c warm amber
 
 
 #[derive(Debug, Clone)]
@@ -137,7 +137,7 @@ impl Default for OverlayState {
             control_mode: ControlMode::Smart,
             voice_mode: VoiceMode::PushToTalk,
             safety_preset: SafetyPreset::Personal,
-            status_text: "Idle".to_string(),
+            status_text: "Sẵn sàng".to_string(),
             cursor_pos: None,
             cursor_visible: false,
             target_mark: None,

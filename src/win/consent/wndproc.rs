@@ -17,7 +17,7 @@ use crate::types::{Bgra, ReviewDecision};
 
 use super::gate::ConsentGate;
 use super::paint::{
-    draw_opensky_header_badge, draw_well_frame, paint_bgra_preview, paint_owner_button, to_wide,
+    draw_header_badge, draw_well_frame, paint_bgra_preview, paint_owner_button, to_wide,
 };
 use super::{
     ACCENT_AMBER, BG_COLOR, ID_ALLOW, ID_DENY, ID_STOP, PANEL_COLOR, TEXT_LIGHT, TEXT_SOFT,
@@ -174,7 +174,7 @@ pub(super) unsafe extern "system" fn modal_wndproc(
             unsafe {
                 let _ = FillRect(hdc, &ps.rcPaint, state.bg_brush);
             }
-            draw_opensky_header_badge(hdc, state.scale, client.right, state.header_y);
+            draw_header_badge(hdc, state.scale, client.right, state.header_y);
             draw_well_frame(hdc, state.payload_well_rect, state.scale);
             if let Some(img) = &state.preview {
                 draw_well_frame(hdc, state.preview_rect, state.scale);

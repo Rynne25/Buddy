@@ -71,8 +71,8 @@ impl OverlayApp {
         let px = |d: f32| -> i32 { (d * scale).round() as i32 };
         let pad = px(14.0);
         let header_h = px(22.0);
-        let close_w = px(62.0);
-        let copy_w = px(62.0);
+        let close_w = px(58.0);
+        let copy_w = px(74.0);
         let top_y = px(10.0);
         let inner_w = w - pad * 2;
         unsafe {
@@ -107,7 +107,7 @@ impl OverlayApp {
             let body_y = top_y + header_h + px(8.0);
             match mode {
                 SheetMode::Ask => {
-                    let send_w = px(68.0);
+                    let send_w = px(64.0);
                     let edit_h = px(32.0);
                     let _ = SetWindowPos(
                         sh.edit,
@@ -171,9 +171,9 @@ impl OverlayApp {
         }
         sh.mode = SheetMode::Ask;
         unsafe {
-            let _ = SetWindowTextW(sh.title, PCWSTR(to_wide("Ask Buddy").as_ptr()));
+            let _ = SetWindowTextW(sh.title, PCWSTR(to_wide("Hỏi Buddy").as_ptr()));
             let _ = SetWindowTextW(sh.edit, w!(""));
-            let _ = SetWindowTextW(sh.close_btn, PCWSTR(to_wide("Cancel").as_ptr()));
+            let _ = SetWindowTextW(sh.close_btn, PCWSTR(to_wide("Hủy").as_ptr()));
             let _ = SetWindowPos(
                 sh.hwnd,
                 Some(HWND_TOPMOST),
@@ -206,7 +206,8 @@ impl OverlayApp {
         unsafe {
             let _ = SetWindowTextW(sh.title, PCWSTR(to_wide("Buddy").as_ptr()));
             let _ = SetWindowTextW(sh.reply_box, PCWSTR(to_wide(&body).as_ptr()));
-            let _ = SetWindowTextW(sh.close_btn, PCWSTR(to_wide("Close").as_ptr()));
+            let _ = SetWindowTextW(sh.copy_btn, PCWSTR(to_wide("Sao chép").as_ptr()));
+            let _ = SetWindowTextW(sh.close_btn, PCWSTR(to_wide("Đóng").as_ptr()));
             let _ = SetWindowPos(
                 sh.hwnd,
                 Some(HWND_TOPMOST),
@@ -299,7 +300,7 @@ impl OverlayApp {
 
         if copied_ok && let Some(sh) = &self.sheet {
             unsafe {
-                let _ = SetWindowTextW(sh.copy_btn, PCWSTR(to_wide("Copied!").as_ptr()));
+                let _ = SetWindowTextW(sh.copy_btn, PCWSTR(to_wide("Đã chép!").as_ptr()));
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(sh.hwnd), None, true);
             }
         }

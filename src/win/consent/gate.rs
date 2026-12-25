@@ -4,7 +4,7 @@ use crate::types::{ReviewRequest, RiskCategory};
 
 use super::{CLICK_GUARD_MS, SCROLL_CHAR_THRESHOLD, SCROLL_LINE_THRESHOLD};
 
-/// Opensky-style natural language question copy derived strictly from OS-verified fields.
+/// Natural-language approval copy derived strictly from OS-verified fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewCopy {
     pub title: String,
@@ -14,7 +14,7 @@ pub struct ReviewCopy {
     pub hint: String,
 }
 
-/// Formats natural Opensky-style approval text from OS facts without inventing unverified claims.
+/// Formats natural Vietnamese approval text from OS facts without inventing unverified claims.
 pub fn format_review_copy(req: &ReviewRequest) -> ReviewCopy {
     let verb = crate::safety::escape_visible(&req.action_verb);
     let app = crate::safety::escape_visible(&req.front_app);
@@ -22,17 +22,17 @@ pub fn format_review_copy(req: &ReviewRequest) -> ReviewCopy {
     let reason = crate::safety::escape_visible(&req.reason);
 
     let (title, no_label) = match req.category {
-        RiskCategory::Money => ("Approve this payment or purchase?", "Keep it"),
-        RiskCategory::Delete => ("Delete this item or content?", "Keep it"),
-        RiskCategory::SendMessage => ("Send or publish this?", "Don't send"),
-        RiskCategory::InstallOrSystem => ("Run or apply this system change?", "Don't run"),
-        RiskCategory::Credentials => ("Allow credential or login step?", "Cancel"),
-        RiskCategory::CloseWindow => ("Close this window or tab?", "Keep open"),
-        RiskCategory::ShellDestructive => ("Blocked shell action", "Cancel"),
-        RiskCategory::ExternalTainted => ("Allow action from external content?", "Deny"),
-        RiskCategory::ProtectedApp => ("Protected app action blocked", "Cancel"),
-        RiskCategory::HardDeny => ("Blocked unsafe action", "Cancel"),
-        RiskCategory::None => ("Confirm this action?", "Cancel"),
+        RiskCategory::Money => ("Xác nhận thanh toán hoặc mua hàng?", "Giữ lại"),
+        RiskCategory::Delete => ("Xác nhận xóa mục hoặc nội dung này?", "Giữ lại"),
+        RiskCategory::SendMessage => ("Xác nhận gửi hoặc đăng nội dung này?", "Không gửi"),
+        RiskCategory::InstallOrSystem => ("Chạy hoặc áp dụng thay đổi hệ thống?", "Không chạy"),
+        RiskCategory::Credentials => ("Cho phép bước đăng nhập hoặc thông tin mật?", "Hủy"),
+        RiskCategory::CloseWindow => ("Đóng cửa sổ hoặc thẻ này?", "Giữ nguyên"),
+        RiskCategory::ShellDestructive => ("Lệnh hệ thống bị chặn", "Hủy"),
+        RiskCategory::ExternalTainted => ("Cho phép hành động từ nội dung ngoài?", "Từ chối"),
+        RiskCategory::ProtectedApp => ("Hành động trên ứng dụng được bảo vệ bị chặn", "Hủy"),
+        RiskCategory::HardDeny => ("Hành động không an toàn bị chặn", "Hủy"),
+        RiskCategory::None => ("Xác nhận thực hiện hành động này?", "Hủy"),
     };
 
     let target_part = if target.is_empty() || target == app {
@@ -43,7 +43,7 @@ pub fn format_review_copy(req: &ReviewRequest) -> ReviewCopy {
     let app_part = if app.is_empty() {
         verb.clone()
     } else {
-        format!("{verb} in {app}")
+        format!("{verb} trong {app}")
     };
     let subtitle = if reason.is_empty() {
         format!("{app_part}{target_part}")
@@ -52,15 +52,15 @@ pub fn format_review_copy(req: &ReviewRequest) -> ReviewCopy {
     };
 
     let hint = if req.spoken_allowed {
-        format!("Say \"Allow\" or \"{no_label}\" · Tab cycles · Esc stops")
+        format!("Nói \"Cho phép\" hoặc \"{no_label}\" · Tab chuyển nút · Esc dừng")
     } else {
-        "Click Allow · Voice can't approve this · Tab cycles · Esc stops".to_string()
+        "Nhấn Cho phép · Không duyệt bằng giọng nói · Tab chuyển · Esc dừng".to_string()
     };
 
     ReviewCopy {
         title: title.to_string(),
         subtitle,
-        yes_label: "Allow".to_string(),
+        yes_label: "Cho phép".to_string(),
         no_label: no_label.to_string(),
         hint,
     }

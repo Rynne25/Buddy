@@ -59,10 +59,11 @@ fn format_review_copy_uses_natural_questions_and_escapes_os_facts() {
         timeout_ms: DEFAULT_TIMEOUT_MS,
     };
     let copy = format_review_copy(&req);
-    assert_eq!(copy.title, "Approve this payment or purchase?");
-    assert_eq!(copy.no_label, "Keep it");
+    assert_eq!(copy.title, "Xác nhận thanh toán hoặc mua hàng?");
+    assert_eq!(copy.no_label, "Giữ lại");
+    assert_eq!(copy.yes_label, "Cho phép");
     assert!(copy.subtitle.contains("Place⟨U+200B⟩ Order"));
-    assert!(copy.hint.contains("Voice can't approve this"));
+    assert!(copy.hint.contains("Không duyệt bằng giọng nói"));
 
     let send_req = ReviewRequest {
         category: RiskCategory::SendMessage,
@@ -70,9 +71,9 @@ fn format_review_copy_uses_natural_questions_and_escapes_os_facts() {
         ..req
     };
     let send_copy = format_review_copy(&send_req);
-    assert_eq!(send_copy.title, "Send or publish this?");
-    assert_eq!(send_copy.no_label, "Don't send");
-    assert!(send_copy.hint.contains("Say \"Allow\""));
+    assert_eq!(send_copy.title, "Xác nhận gửi hoặc đăng nội dung này?");
+    assert_eq!(send_copy.no_label, "Không gửi");
+    assert!(send_copy.hint.contains("Nói \"Cho phép\""));
 }
 
 #[test]

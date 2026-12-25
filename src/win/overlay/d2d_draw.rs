@@ -91,6 +91,7 @@ pub(super) unsafe fn d2d_draw_ellipse(
     unsafe { f(ctx.as_raw(), ell, brush.as_raw(), stroke_width, std::ptr::null_mut()) };
 }
 
+#[allow(dead_code)]
 pub(super) unsafe fn d2d_draw_line(
     ctx: &ID2D1DeviceContext,
     p0: Vec2,

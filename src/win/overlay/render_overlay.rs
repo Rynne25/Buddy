@@ -5,7 +5,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_TIMER,
 };
 
-use super::d2d::{RawEllipse, Vec2, d2d_draw_ellipse, d2d_draw_line, d2d_fill_ellipse};
+use super::d2d::{RawEllipse, Vec2, d2d_draw_ellipse, d2d_fill_ellipse};
 use super::{ANIM_TIMER_ID, MARK_ARRIVE_DURATION, OverlayApp, PULSE_DURATION};
 
 impl OverlayApp {
@@ -29,11 +29,11 @@ impl OverlayApp {
             let expand = (1.0 - ease) * 6.0 * self.scale;
 
             if let (Ok(halo), Ok(stroke), Ok(soft_fill), Ok(bg), Ok(fg)) = (
-                self.gpu.brush(1.0, 1.0, 1.0, 0.94 * alpha),         // white outer halo
-                self.gpu.brush(0.149, 0.545, 1.0, 0.98 * alpha),       // #268bff sky
-                self.gpu.brush(0.149, 0.545, 1.0, 0.08 * alpha),
-                self.gpu.brush(0.063, 0.110, 0.227, 0.95 * alpha),     // #101c3a caption card
-                self.gpu.brush(1.0, 1.0, 1.0, alpha),
+                self.gpu.brush(0.945, 0.965, 0.975, 0.88 * alpha),   // #f1f6f9 ice halo
+                self.gpu.brush(0.502, 0.859, 0.929, 0.98 * alpha),   // #80dbed optical signal cyan
+                self.gpu.brush(0.502, 0.859, 0.929, 0.08 * alpha),
+                self.gpu.brush(0.043, 0.051, 0.059, 0.93 * alpha),   // #0b0d0f graphite subtitle tag
+                self.gpu.brush(0.945, 0.965, 0.975, alpha),
             ) {
                 let r = D2D_RECT_F {
                     left: rect.x as f32 - ox - expand,
@@ -113,8 +113,8 @@ impl OverlayApp {
             let radius = (8.0 + 30.0 * ease) * self.scale;
             let alpha = (1.0 - t) * 0.90;
             if let (Ok(halo), Ok(ring)) = (
-                self.gpu.brush(1.0, 1.0, 1.0, alpha * 0.65),
-                self.gpu.brush(0.149, 0.545, 1.0, alpha), // #268bff sky ripple
+                self.gpu.brush(0.945, 0.965, 0.975, alpha * 0.55),
+                self.gpu.brush(0.502, 0.859, 0.929, alpha), // #80dbed optical cyan ripple
             ) {
                 let ell_outer = RawEllipse {
                     point: Vec2 {
@@ -145,54 +145,30 @@ impl OverlayApp {
             let x = cx - ox;
             let y = cy - oy;
             let s = self.scale;
-            if let (Ok(glow), Ok(fill), Ok(border)) = (
-                self.gpu.brush(0.400, 0.843, 1.0, 0.24),
-                self.gpu.brush(0.149, 0.545, 1.0, 0.98), // #268bff sky pointer
-                self.gpu.brush(1.0, 1.0, 1.0, 0.98),
+            if let (Ok(glow), Ok(rim), Ok(core)) = (
+                self.gpu.brush(0.502, 0.859, 0.929, 0.24), // #80dbed soft optical aura
+                self.gpu.brush(0.945, 0.965, 0.975, 0.94), // #f1f6f9 thin ice ring
+                self.gpu.brush(0.502, 0.859, 0.929, 0.98), // #80dbed glowing cyan center
             ) {
                 let halo = RawEllipse {
                     point: Vec2 { x, y },
-                    radius_x: 10.0 * s,
-                    radius_y: 10.0 * s,
+                    radius_x: 11.5 * s,
+                    radius_y: 11.5 * s,
                 };
-                // Crisp pointer chevron with white outer outline and tip exactly at (x, y).
-                let tip = Vec2 { x, y };
-                let left_wing = Vec2 {
-                    x: x + 2.0 * s,
-                    y: y + 17.0 * s,
+                let outer = RawEllipse {
+                    point: Vec2 { x, y },
+                    radius_x: 5.6 * s,
+                    radius_y: 5.6 * s,
                 };
-                let notch = Vec2 {
-                    x: x + 6.5 * s,
-                    y: y + 12.5 * s,
-                };
-                let right_wing = Vec2 {
-                    x: x + 13.5 * s,
-                    y: y + 12.5 * s,
-                };
-                let tail_end = Vec2 {
-                    x: x + 11.5 * s,
-                    y: y + 20.5 * s,
+                let dot = RawEllipse {
+                    point: Vec2 { x, y },
+                    radius_x: 3.8 * s,
+                    radius_y: 3.8 * s,
                 };
                 unsafe {
                     d2d_fill_ellipse(ctx, &halo, &glow);
-                    for (a, b) in [
-                        (tip, left_wing),
-                        (tip, right_wing),
-                        (left_wing, notch),
-                        (notch, right_wing),
-                        (notch, tail_end),
-                    ] {
-                        d2d_draw_line(ctx, a, b, &border, 4.2 * s);
-                    }
-                    for (a, b) in [
-                        (tip, left_wing),
-                        (tip, right_wing),
-                        (left_wing, notch),
-                        (notch, right_wing),
-                        (notch, tail_end),
-                    ] {
-                        d2d_draw_line(ctx, a, b, &fill, 2.0 * s);
-                    }
+                    d2d_draw_ellipse(ctx, &outer, &rim, 1.4 * s);
+                    d2d_fill_ellipse(ctx, &dot, &core);
                 }
             }
         }

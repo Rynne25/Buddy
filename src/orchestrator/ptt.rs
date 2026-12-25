@@ -66,7 +66,7 @@ impl Orchestrator {
         if let Some(player) = &self.audio_player {
             player.cut();
         }
-        self.set_state(OrchestratorState::PttListening, "Listening...");
+        self.set_state(OrchestratorState::PttListening, "Đang nghe...");
         let (capture, pcm_rx) =
             AudioCapture::start(self.config.mic_device_name.clone(), self.fxsound_active)?;
         self.overlay.set_mic_level_source(Some(capture.mic_level_handle()));
@@ -101,7 +101,7 @@ impl Orchestrator {
         // any buffered tail samples before exiting on Disconnected.
         drop(p.capture);
         drop(p.pcm_tx);
-        self.set_state(OrchestratorState::Planning, "Transcribing...");
+        self.set_state(OrchestratorState::Planning, "Đang nhận dạng...");
         self.pending_ptt = Some(PendingPtt {
             result_rx: p.result_rx,
             forward_task: p.forward_task,
@@ -118,20 +118,20 @@ impl Orchestrator {
                 self.handle_user_utterance(text, Origin::Owner).await;
             }
             Ok(Ok(_)) => {
-                self.set_state(OrchestratorState::Idle, "No speech");
+                self.set_state(OrchestratorState::Idle, "Không thấy giọng nói");
             }
             Ok(Err(err)) => {
                 warn!(%err, "PTT transcription failed");
-                self.set_state(OrchestratorState::Idle, format!("STT err: {err}"));
+                self.set_state(OrchestratorState::Idle, format!("Lỗi STT: {err}"));
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                self.set_state(OrchestratorState::Idle, "Idle");
+                self.set_state(OrchestratorState::Idle, "Sẵn sàng");
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                 if Instant::now() >= pending.deadline {
                     warn!("PTT transcription timed out");
                     pending.forward_task.abort();
-                    self.set_state(OrchestratorState::Idle, "STT timeout");
+                    self.set_state(OrchestratorState::Idle, "Hết giờ nhận dạng");
                 } else {
                     self.pending_ptt = Some(pending);
                 }

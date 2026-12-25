@@ -6,9 +6,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GetWindowLongPtrW, GWLP_USERDATA, HMENU, SetWindowLongPtrW, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_NCCREATE, WM_PAINT, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
+    GetWindowLongPtrW, GWLP_USERDATA, HMENU, LWA_ALPHA, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM,
+    WM_NCCREATE, WM_PAINT, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -19,7 +20,7 @@ use super::win32_ui::{
     draw_rounded_frame, paint_pill_button, read_window_text, set_ctrl_font,
 };
 use super::{
-    OverlayApp, SET_BG_COLOR, SET_BORDER_COLOR, SET_ICE_COLOR, SET_PANEL_COLOR, SET_TEXT_COLOR,
+    OverlayApp, SET_BG_COLOR, SET_ICE_COLOR, SET_PANEL_COLOR, SET_TEXT_COLOR, SET_TOP_COLOR,
     SHEET_CLOSE, SHEET_COPY, SHEET_EDIT, SHEET_PROMPT_H_DIP, SHEET_REPLY_BOX, SHEET_SEND,
     SHEET_TITLE, SHEET_W_DIP, SheetCtrls, SheetMode, UiRect, WM_APP_SHEET_CANCEL,
     WM_APP_SHEET_SUBMIT,
@@ -33,7 +34,7 @@ pub(super) fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtr
 
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             w!("BuddySheetWindow"),
             w!("Buddy"),
             WS_POPUP | WS_CLIPCHILDREN,
@@ -48,6 +49,7 @@ pub(super) fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtr
         )
         .map_err(|e| BuddyError::Overlay(format!("sheet CreateWindowExW failed: {e}")))?
     };
+    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 236, LWA_ALPHA) };
     apply_opensky_dwm_chrome(hwnd);
 
     let bg_brush = unsafe { CreateSolidBrush(COLORREF(SET_BG_COLOR)) };
@@ -57,7 +59,7 @@ pub(super) fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtr
 
     let title = add_set_label(
         hwnd,
-        "Ask Buddy",
+        "Hỏi Buddy",
         UiRect {
             x: px(14.0),
             y: px(10.0),
@@ -103,11 +105,11 @@ pub(super) fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtr
 
     let send_btn = add_owner_button(
         hwnd,
-        "Send",
+        "Gửi",
         UiRect {
-            x: win_w - px(82.0),
+            x: win_w - px(78.0),
             y: px(40.0),
-            w: px(68.0),
+            w: px(64.0),
             h: px(32.0),
         },
         bold_font,
@@ -115,11 +117,11 @@ pub(super) fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtr
     );
     let close_btn = add_owner_button(
         hwnd,
-        "Close",
+        "Đóng",
         UiRect {
-            x: win_w - px(76.0),
+            x: win_w - px(72.0),
             y: px(9.0),
-            w: px(62.0),
+            w: px(58.0),
             h: px(24.0),
         },
         ui_font,
@@ -128,11 +130,11 @@ pub(super) fn create_sheet_window(scale: f32, app_ptr: isize) -> Result<SheetCtr
 
     let copy_btn = add_owner_button(
         hwnd,
-        "Copy",
+        "Sao chép",
         UiRect {
-            x: win_w - px(146.0),
+            x: win_w - px(152.0),
             y: px(9.0),
-            w: px(62.0),
+            w: px(74.0),
             h: px(24.0),
         },
         ui_font,
@@ -217,7 +219,7 @@ pub(super) unsafe extern "system" fn sheet_wndproc(
             let primary = dis.CtlID as usize == SHEET_SEND;
             let text = if let Some(sh) = &app.sheet {
                 if dis.CtlID as usize == SHEET_SEND {
-                    "Send".to_string()
+                    "Gửi".to_string()
                 } else if dis.CtlID as usize == SHEET_COPY {
                     read_window_text(sh.copy_btn)
                 } else {
@@ -244,7 +246,7 @@ pub(super) unsafe extern "system" fn sheet_wndproc(
                     SheetMode::Ask => RECT {
                         left: pad,
                         top: body_y,
-                        right: client.right - pad - px(76.0),
+                        right: client.right - pad - px(72.0),
                         bottom: body_y + px(32.0),
                     },
                     SheetMode::Reply | SheetMode::Hidden => RECT {
@@ -256,7 +258,7 @@ pub(super) unsafe extern "system" fn sheet_wndproc(
                 };
                 unsafe {
                     let _ = FillRect(hdc, &ps.rcPaint, sh.bg_brush);
-                    draw_rounded_frame(hdc, well_r, SET_PANEL_COLOR, SET_BORDER_COLOR, px(10.0));
+                    draw_rounded_frame(hdc, well_r, SET_PANEL_COLOR, SET_TOP_COLOR, px(10.0));
                     let _ = EndPaint(hwnd, &ps);
                 }
                 return LRESULT(0);

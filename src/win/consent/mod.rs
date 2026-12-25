@@ -25,17 +25,17 @@ pub(super) const ID_PAYLOAD: usize = 1004;
 pub(super) const ID_COUNTDOWN: usize = 1005;
 pub(super) const ID_HINT: usize = 1006;
 
-// Deep-navy palette aligned 1:1 with Opensky tokens (Win32 COLORREF is 0x00BBGGRR).
-pub(super) const BG_COLOR: u32 = 0x003A_1C10; // #101c3a surface-bottom
-pub(super) const SURFACE_TOP_COLOR: u32 = 0x005F_3622; // #22365f surface-top / secondary pill
-pub(super) const PANEL_COLOR: u32 = 0x002C_1004; // #04102c well
-pub(super) const BORDER_COLOR: u32 = 0x006A_432B; // #2b436a subtle card line
-pub(super) const SKY_COLOR: u32 = 0x00FF_8B26; // #268bff sky accent
-pub(super) const TEXT_LIGHT: u32 = 0x00FF_FFFF; // #ffffff primary
-pub(super) const TEXT_SOFT: u32 = 0x00FA_E3D3; // #d3e3fa secondary
-pub(super) const TEXT_MUTED: u32 = 0x009F_8C7B; // muted caption/disabled ink
-pub(super) const ACCENT_AMBER: u32 = 0x0061_C8FF; // #ffc861 warn
-pub(super) const STOP_BG: u32 = 0x0031_254A; // muted stop fill
+// Graphite obsidian palette aligned with ITACHI (Win32 COLORREF is 0x00BBGGRR).
+pub(super) const BG_COLOR: u32 = 0x000F_0D0B; // #0b0d0f graphite surface
+pub(super) const SURFACE_TOP_COLOR: u32 = 0x001E_1915; // #15191e elevated pill
+pub(super) const PANEL_COLOR: u32 = 0x000B_0907; // #07090b recessed well
+pub(super) const BORDER_COLOR: u32 = 0x003A_312A; // #2a313a hairline border
+pub(super) const SKY_COLOR: u32 = 0x00ED_DB80; // #80dbed optical signal cyan
+pub(super) const TEXT_LIGHT: u32 = 0x00F9_F6F1; // #f1f6f9 ice primary ink
+pub(super) const TEXT_SOFT: u32 = 0x00BE_B4A7; // #a7b4be mist secondary ink
+pub(super) const TEXT_MUTED: u32 = 0x007C_7268; // muted caption/disabled ink
+pub(super) const ACCENT_AMBER: u32 = 0x005C_B8F5; // #f5b85c warm amber
+pub(super) const STOP_BG: u32 = 0x001E_1B2E; // calm dark stop fill
 pub(super) const STOP_FG: u32 = 0x0085_8DFF; // #ff8d85 stop
 
 #[derive(Clone, Copy)]

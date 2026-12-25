@@ -32,8 +32,7 @@ use windows::core::{Interface, w};
 use crate::types::{BuddyError, OrchestratorState, Result};
 
 pub(super) use super::d2d_draw::{
-    Mat3x2, RawEllipse, Vec2, d2d_draw_ellipse, d2d_draw_line, d2d_fill_ellipse,
-    d2d_set_transform,
+    Mat3x2, RawEllipse, Vec2, d2d_draw_ellipse, d2d_fill_ellipse, d2d_set_transform,
 };
 
 pub(super) struct GpuStack {
@@ -227,10 +226,24 @@ pub(super) fn should_auto_show_reply_sheet(state: OrchestratorState, text: &str)
                 | "No speech"
                 | "Cancelled"
                 | "STT timeout"
+                | "Sẵn sàng"
+                | "Sẵn sàng (FxSound)"
+                | "Xong"
+                | "Tiếp tục"
+                | "Đã tắt Live"
+                | "Không thấy giọng nói"
+                | "Đã hủy"
+                | "Hết giờ nhận dạng"
+                | "Live hết giờ chờ"
+                | "Ngoại tuyến (chỉ lệnh nhanh)"
         )
         || t.starts_with("Mode: ")
         || t.starts_with("Stopped (")
         || t.starts_with("Safety: ")
+        || t.starts_with("Chế độ: ")
+        || t.starts_with("Đã dừng (")
+        || t.starts_with("An toàn: ")
+        || t.starts_with("Sẵn sàng (")
     {
         return false;
     }
@@ -243,16 +256,18 @@ pub(super) fn should_auto_show_reply_sheet(state: OrchestratorState, text: &str)
         || t.starts_with("Capture err:")
         || t.starts_with("Err:")
         || t.starts_with("Try:")
+        || t.starts_with("Lỗi")
+        || t.starts_with("Thử:")
 }
 
 pub(super) fn status_rgb(state: OrchestratorState) -> (f32, f32, f32) {
-    // Aligned with Opensky tokens: ok=#4fe0b0, ice=#66d7ff, sky=#268bff, warn=#ffc861, stop=#ff8d85.
+    // ITACHI palette: Ice=#c3d2dc, Signal=#80dbed, Sage=#8cd6a8, Amber=#f5b85c, Stop=#ff8d85.
     match state {
-        OrchestratorState::Idle => (0.788, 0.863, 0.973),
-        OrchestratorState::PttListening => (0.400, 0.843, 1.0),
-        OrchestratorState::LiveActive => (0.310, 0.878, 0.690),
-        OrchestratorState::Planning | OrchestratorState::Reviewing => (1.0, 0.784, 0.380),
-        OrchestratorState::Acting => (0.149, 0.545, 1.0),
+        OrchestratorState::Idle => (0.765, 0.824, 0.863),
+        OrchestratorState::PttListening => (0.502, 0.859, 0.929),
+        OrchestratorState::LiveActive => (0.553, 0.839, 0.659),
+        OrchestratorState::Planning | OrchestratorState::Reviewing => (0.961, 0.722, 0.361),
+        OrchestratorState::Acting => (0.502, 0.859, 0.929),
         OrchestratorState::Stopped => (1.0, 0.553, 0.522),
     }
 }

@@ -79,7 +79,7 @@ impl OverlayApp {
                 self.state.config.speaker_device_name.as_deref(),
             );
             let warn = if self.state.fxsound_warning {
-                "Warning: FxSound detected — loopback echo risk (soft-mute active)"
+                "Cảnh báo: Đang bật FxSound — dễ dội âm khi Live (đã giảm âm tạm)."
             } else {
                 ""
             };

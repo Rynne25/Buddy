@@ -211,11 +211,11 @@ impl Orchestrator {
                     accounts_total = st.accounts_total,
                     "connected to AIStudio2API"
                 );
-                format!("Ready ({}/{} acct)", st.accounts_ready, st.accounts_total)
+                format!("Sẵn sàng ({}/{} TK)", st.accounts_ready, st.accounts_total)
             }
             Err(err) => {
                 warn!(%err, "AIStudio2API health check failed at startup");
-                "Offline (fast-path only)".to_string()
+                "Ngoại tuyến (chỉ lệnh nhanh)".to_string()
             }
         };
         overlay.set_state(OrchestratorState::Idle, &status_note);
@@ -289,7 +289,24 @@ impl Orchestrator {
         }
         self.revert_free_preset(reason);
         self.overlay.clear_visuals();
-        self.set_state(OrchestratorState::Stopped, format!("Stopped ({reason})"));
+        let reason_vi = match reason {
+            "shutdown" => "tắt",
+            "hooks_lost" => "mất hook",
+            "esc_double_tap" => "Esc x2",
+            "ui_stop_button" => "nút Dừng",
+            "tray_quit" => "thoát khay",
+            "cancelled_in_plan"
+            | "cancelled_in_plan_tool"
+            | "cancelled_after_tool"
+            | "cancelled_in_live_tool"
+            | "cancelled_in_tts"
+            | "ui_stop_in_tts" => "đã hủy",
+            "spoken_stop" | "spoken_live_stop" => "lệnh dừng",
+            "pause" => "tạm dừng",
+            "review_stop" => "hủy duyệt",
+            other => other,
+        };
+        self.set_state(OrchestratorState::Stopped, format!("Đã dừng ({reason_vi})"));
         self.log_audit(
             "emergency_stop",
             Origin::Owner,

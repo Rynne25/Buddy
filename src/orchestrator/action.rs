@@ -140,10 +140,8 @@ impl Orchestrator {
                     *g = None;
                 }
                 let ext_slot = Arc::clone(&self.pending_consent);
-                self.set_state(
-                    OrchestratorState::Reviewing,
-                    format!("Review: {category:?}"),
-                );
+                let review_status = format!("Duyệt: {}", review_category_vi(category));
+                self.set_state(OrchestratorState::Reviewing, review_status.clone());
                 let mut modal_task =
                     tokio::task::spawn_blocking(move || show_consent_modal_with_external(&req, Some(ext_slot)));
                 let decision = loop {
@@ -226,13 +224,13 @@ impl Orchestrator {
                                         }
                                         self.set_state(
                                             OrchestratorState::Reviewing,
-                                            format!("Review: {category:?}"),
+                                            review_status.clone(),
                                         );
                                     }
                                     Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                                         self.set_state(
                                             OrchestratorState::Reviewing,
-                                            format!("Review: {category:?}"),
+                                            review_status.clone(),
                                         );
                                     }
                                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -240,7 +238,7 @@ impl Orchestrator {
                                             pending.forward_task.abort();
                                             self.set_state(
                                                 OrchestratorState::Reviewing,
-                                                format!("Review: {category:?}"),
+                                                review_status.clone(),
                                             );
                                         } else {
                                             self.pending_ptt = Some(pending);
@@ -330,5 +328,21 @@ impl Orchestrator {
                 .await
             }
         }
+    }
+}
+
+fn review_category_vi(category: RiskCategory) -> &'static str {
+    match category {
+        RiskCategory::Money => "Thanh toán",
+        RiskCategory::Delete => "Xóa dữ liệu",
+        RiskCategory::SendMessage => "Gửi nội dung",
+        RiskCategory::InstallOrSystem => "Hệ thống",
+        RiskCategory::Credentials => "Mật khẩu",
+        RiskCategory::CloseWindow => "Đóng cửa sổ",
+        RiskCategory::ShellDestructive => "Lệnh bị chặn",
+        RiskCategory::ExternalTainted => "Nội dung ngoài",
+        RiskCategory::ProtectedApp => "App bảo vệ",
+        RiskCategory::HardDeny => "Không an toàn",
+        RiskCategory::None => "Xác nhận",
     }
 }

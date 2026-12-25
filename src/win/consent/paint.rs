@@ -22,21 +22,30 @@ use super::{
     STOP_FG, SURFACE_TOP_COLOR, TEXT_LIGHT, TEXT_MUTED,
 };
 
-pub(super) fn draw_opensky_header_badge(hdc: HDC, scale: f32, win_w: i32, header_y: i32) {
+pub(super) fn draw_header_badge(hdc: HDC, scale: f32, win_w: i32, header_y: i32) {
     let s = |d: f32| -> i32 { (d * scale).round() as i32 };
     unsafe {
-        let sky_brush = CreateSolidBrush(COLORREF(SKY_COLOR));
-        let sky_pen = CreatePen(PS_SOLID, 1, COLORREF(SKY_COLOR));
-        let prev_b = SelectObject(hdc, HGDIOBJ(sky_brush.0));
-        let prev_p = SelectObject(hdc, HGDIOBJ(sky_pen.0));
-        let _ = RoundRect(hdc, s(14.0), s(9.0), s(40.0), s(35.0), s(8.0), s(8.0));
+        let cap_brush = CreateSolidBrush(COLORREF(SURFACE_TOP_COLOR));
+        let cap_pen = CreatePen(PS_SOLID, 1, COLORREF(BORDER_COLOR));
+        let prev_b = SelectObject(hdc, HGDIOBJ(cap_brush.0));
+        let prev_p = SelectObject(hdc, HGDIOBJ(cap_pen.0));
+        let _ = RoundRect(hdc, s(14.0), s(9.0), s(40.0), s(35.0), s(10.0), s(10.0));
 
-        // Buddy geometric compass horizon mark (neutral sky motif).
-        let white_pen = CreatePen(PS_SOLID, s(1.5).max(1), COLORREF(TEXT_LIGHT));
-        SelectObject(hdc, HGDIOBJ(white_pen.0));
-        let _ = Ellipse(hdc, s(19.0), s(14.0), s(35.0), s(30.0));
-        let _ = MoveToEx(hdc, s(21.0), s(22.0), None);
-        let _ = LineTo(hdc, s(33.0), s(22.0));
+        // Minimalist Cloud emblem in Ice ink + subtle Signal Cyan accent dot.
+        let cloud_brush = CreateSolidBrush(COLORREF(TEXT_LIGHT));
+        let cloud_pen = CreatePen(PS_SOLID, 1, COLORREF(TEXT_LIGHT));
+        SelectObject(hdc, HGDIOBJ(cloud_brush.0));
+        SelectObject(hdc, HGDIOBJ(cloud_pen.0));
+        let _ = Ellipse(hdc, s(19.0), s(20.0), s(26.0), s(27.0));
+        let _ = Ellipse(hdc, s(23.0), s(16.0), s(32.0), s(25.0));
+        let _ = Ellipse(hdc, s(29.0), s(20.0), s(35.0), s(27.0));
+        let _ = RoundRect(hdc, s(20.0), s(22.0), s(34.0), s(27.0), s(3.0), s(3.0));
+
+        let dot_brush = CreateSolidBrush(COLORREF(SKY_COLOR));
+        let dot_pen = CreatePen(PS_SOLID, 1, COLORREF(SKY_COLOR));
+        SelectObject(hdc, HGDIOBJ(dot_brush.0));
+        SelectObject(hdc, HGDIOBJ(dot_pen.0));
+        let _ = Ellipse(hdc, s(33.0), s(27.0), s(38.0), s(32.0));
 
         let div_pen: HPEN = CreatePen(PS_SOLID, 1, COLORREF(BORDER_COLOR));
         SelectObject(hdc, HGDIOBJ(div_pen.0));
@@ -46,9 +55,12 @@ pub(super) fn draw_opensky_header_badge(hdc: HDC, scale: f32, win_w: i32, header
         SelectObject(hdc, prev_b);
         SelectObject(hdc, prev_p);
         let _ = DeleteObject(HGDIOBJ(div_pen.0));
-        let _ = DeleteObject(HGDIOBJ(white_pen.0));
-        let _ = DeleteObject(HGDIOBJ(sky_pen.0));
-        let _ = DeleteObject(HGDIOBJ(sky_brush.0));
+        let _ = DeleteObject(HGDIOBJ(dot_pen.0));
+        let _ = DeleteObject(HGDIOBJ(dot_brush.0));
+        let _ = DeleteObject(HGDIOBJ(cloud_pen.0));
+        let _ = DeleteObject(HGDIOBJ(cloud_brush.0));
+        let _ = DeleteObject(HGDIOBJ(cap_pen.0));
+        let _ = DeleteObject(HGDIOBJ(cap_brush.0));
     }
 }
 
@@ -78,11 +90,11 @@ pub(super) fn paint_owner_button(dis: &DRAWITEMSTRUCT, state: &ModalState) {
     let (fill_c, border_c, text_c, text_str): (u32, u32, u32, &str) = match id {
         ID_ALLOW => {
             if disabled {
-                (0x0047_271A, BORDER_COLOR, TEXT_MUTED, "Allow")
+                (0x0018_1411, BORDER_COLOR, TEXT_MUTED, "Cho phép")
             } else if pressed {
-                (0x00FA_E3D3, TEXT_LIGHT, BG_COLOR, "Allow")
+                (0x00D8_D0C6, TEXT_LIGHT, BG_COLOR, "Cho phép")
             } else {
-                (TEXT_LIGHT, TEXT_LIGHT, BG_COLOR, "Allow")
+                (TEXT_LIGHT, TEXT_LIGHT, BG_COLOR, "Cho phép")
             }
         }
         ID_DENY => {
@@ -199,30 +211,30 @@ pub(super) fn draw_marker_copy(src: &Bgra, marker: Option<RectPx>) -> Bgra {
     let y0 = (r.y - 4).clamp(0, h - 1);
     let x1 = (r.right() + 4).clamp(0, w - 1);
     let y1 = (r.bottom() + 4).clamp(0, h - 1);
-    // Outer white contrast halo matching Opensky highlight rings (`0 0 0 2px #ffffff`).
+    // Outer Ice contrast halo (#F1F6F9 -> BGRA 0xF9, 0xF6, 0xF1).
     let outer_x0 = (x0 - 2).max(0);
     let outer_y0 = (y0 - 2).max(0);
     let outer_x1 = (x1 + 2).min(w - 1);
     let outer_y1 = (y1 + 2).min(h - 1);
     for t in 0..2 {
         for x in outer_x0..=outer_x1 {
-            set_px_bgra(&mut copy, x, (outer_y0 + t).min(h - 1), [0xFF, 0xFF, 0xFF, 0xFF]);
-            set_px_bgra(&mut copy, x, (outer_y1 - t).max(0), [0xFF, 0xFF, 0xFF, 0xFF]);
+            set_px_bgra(&mut copy, x, (outer_y0 + t).min(h - 1), [0xF9, 0xF6, 0xF1, 0xFF]);
+            set_px_bgra(&mut copy, x, (outer_y1 - t).max(0), [0xF9, 0xF6, 0xF1, 0xFF]);
         }
         for y in outer_y0..=outer_y1 {
-            set_px_bgra(&mut copy, (outer_x0 + t).min(w - 1), y, [0xFF, 0xFF, 0xFF, 0xFF]);
-            set_px_bgra(&mut copy, (outer_x1 - t).max(0), y, [0xFF, 0xFF, 0xFF, 0xFF]);
+            set_px_bgra(&mut copy, (outer_x0 + t).min(w - 1), y, [0xF9, 0xF6, 0xF1, 0xFF]);
+            set_px_bgra(&mut copy, (outer_x1 - t).max(0), y, [0xF9, 0xF6, 0xF1, 0xFF]);
         }
     }
-    // Primary 3 px Opensky `sky` ring (#268bff -> BGRA 0xFF, 0x8B, 0x26).
+    // Primary 3 px ITACHI Signal Cyan ring (#80DBED -> BGRA 0xED, 0xDB, 0x80).
     for t in 0..3 {
         for x in x0..=x1 {
-            set_px_bgra(&mut copy, x, (y0 + t).min(h - 1), [0xFF, 0x8B, 0x26, 0xFF]);
-            set_px_bgra(&mut copy, x, (y1 - t).max(0), [0xFF, 0x8B, 0x26, 0xFF]);
+            set_px_bgra(&mut copy, x, (y0 + t).min(h - 1), [0xED, 0xDB, 0x80, 0xFF]);
+            set_px_bgra(&mut copy, x, (y1 - t).max(0), [0xED, 0xDB, 0x80, 0xFF]);
         }
         for y in y0..=y1 {
-            set_px_bgra(&mut copy, (x0 + t).min(w - 1), y, [0xFF, 0x8B, 0x26, 0xFF]);
-            set_px_bgra(&mut copy, (x1 - t).max(0), y, [0xFF, 0x8B, 0x26, 0xFF]);
+            set_px_bgra(&mut copy, (x0 + t).min(w - 1), y, [0xED, 0xDB, 0x80, 0xFF]);
+            set_px_bgra(&mut copy, (x1 - t).max(0), y, [0xED, 0xDB, 0x80, 0xFF]);
         }
     }
     copy

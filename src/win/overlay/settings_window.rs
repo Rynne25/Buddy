@@ -27,7 +27,7 @@ use super::{
 
 pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<SettingsCtrls> {
     let px = |d: f32| -> i32 { (d * scale).round() as i32 };
-    let win_w = px(404.0);
+    let win_w = px(436.0);
     let win_h = px(422.0);
     let mut work = RECT::default();
     let _ = unsafe {
@@ -46,7 +46,7 @@ pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<Setti
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             w!("BuddySettingsWindow"),
-            w!("Buddy Settings"),
+            w!("Cài đặt Buddy"),
             WS_POPUP | WS_CLIPCHILDREN,
             pos_x,
             pos_y,
@@ -67,18 +67,18 @@ pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<Setti
     let bold_font = create_ui_font(px(14.0), true);
 
     let pad = px(18.0);
-    let lbl_w = px(124.0);
+    let lbl_w = px(152.0);
     let fld_x = pad + lbl_w + px(8.0);
     let fld_w = win_w - fld_x - pad;
     let row_h = px(24.0);
 
     add_set_label(
         hwnd,
-        "Buddy Settings",
+        "Cài đặt Buddy",
         UiRect {
             x: px(22.0),
             y: px(12.0),
-            w: px(200.0),
+            w: px(220.0),
             h: px(24.0),
         },
         bold_font,
@@ -86,37 +86,37 @@ pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<Setti
     );
 
     let mut y = px(56.0);
-    add_set_label(hwnd, "Safety preset", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
+    add_set_label(hwnd, "Mức an toàn", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
     let preset = add_combo(
         hwnd,
         UiRect { x: fld_x, y, w: fld_w, h: px(120.0) },
         font,
         SET_PRESET,
-        &["Careful", "Personal", "Free"],
+        &["Cẩn trọng", "Cá nhân", "Tự do"],
     );
     y += px(34.0);
 
-    add_set_label(hwnd, "Control mode", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
+    add_set_label(hwnd, "Chế độ điều khiển", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
     let control = add_combo(
         hwnd,
         UiRect { x: fld_x, y, w: fld_w, h: px(120.0) },
         font,
         SET_CONTROL,
-        &["Smart", "Drive", "Guide"],
+        &["Thông minh", "Tự lái", "Hướng dẫn"],
     );
     y += px(34.0);
 
-    add_set_label(hwnd, "Voice mode", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
+    add_set_label(hwnd, "Chế độ giọng nói", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
     let voice = add_combo(
         hwnd,
         UiRect { x: fld_x, y, w: fld_w, h: px(100.0) },
         font,
         SET_VOICE,
-        &["PushToTalk", "Live"],
+        &["Nhấn để nói", "Live"],
     );
     y += px(34.0);
 
-    add_set_label(hwnd, "AIStudio2API URL", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
+    add_set_label(hwnd, "URL AIStudio2API", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
     let url = add_edit(hwnd, UiRect { x: fld_x, y, w: fld_w, h: row_h }, font, SET_URL);
     y += px(34.0);
 
@@ -128,7 +128,7 @@ pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<Setti
         CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Enable TTS voice replies"),
+            w!("Bật phản hồi giọng nói TTS"),
             WS_CHILD
                 | WS_VISIBLE
                 | WS_TABSTOP
@@ -147,23 +147,23 @@ pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<Setti
     set_ctrl_font(tts, font);
     y += px(34.0);
 
-    add_set_label(hwnd, "Microphone", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
+    add_set_label(hwnd, "Micro", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
     let mic = add_combo(
         hwnd,
         UiRect { x: fld_x, y, w: fld_w, h: px(140.0) },
         font,
         SET_MIC,
-        &["System default"],
+        &["Mặc định hệ thống"],
     );
     y += px(34.0);
 
-    add_set_label(hwnd, "Speaker", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
+    add_set_label(hwnd, "Loa", UiRect { x: pad, y, w: lbl_w, h: row_h }, font, 0);
     let speaker = add_combo(
         hwnd,
         UiRect { x: fld_x, y, w: fld_w, h: px(140.0) },
         font,
         SET_SPEAKER,
-        &["System default"],
+        &["Mặc định hệ thống"],
     );
     y += px(36.0);
 
@@ -179,14 +179,14 @@ pub(super) fn create_settings_window(scale: f32, app_ptr: isize) -> Result<Setti
     let btn_w = (win_w - pad * 2 - px(10.0)) / 2;
     add_owner_button(
         hwnd,
-        "Close",
+        "Đóng",
         UiRect { x: pad, y, w: btn_w, h: px(32.0) },
         font,
         SET_CLOSE,
     );
     add_owner_button(
         hwnd,
-        "Save",
+        "Lưu",
         UiRect { x: pad + btn_w + px(10.0), y, w: btn_w, h: px(32.0) },
         font,
         SET_SAVE,
@@ -271,7 +271,7 @@ pub(super) unsafe extern "system" fn settings_wndproc(
         WM_DRAWITEM => {
             let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
             let id = dis.CtlID as usize;
-            let label = if id == SET_SAVE { "Save" } else { "Close" };
+            let label = if id == SET_SAVE { "Lưu" } else { "Đóng" };
             paint_pill_button(dis, app.scale, id == SET_SAVE, label);
             LRESULT(1)
         }

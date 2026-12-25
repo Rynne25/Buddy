@@ -268,7 +268,7 @@ pub(super) fn add_combo(
 pub(super) fn populate_device_combo(combo: HWND, devices: &[AudioDeviceInfo], selected: Option<&str>) {
     unsafe {
         SendMessageW(combo, CB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
-        let def = to_wide("System default");
+        let def = to_wide("Mặc định hệ thống");
         SendMessageW(
             combo,
             CB_ADDSTRING,

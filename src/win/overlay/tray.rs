@@ -8,15 +8,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::types::{ControlMode, OrchestratorState};
+
 use super::win32_ui::to_wide;
 use super::{
     IDM_TRAY_ASK, IDM_TRAY_HEADER, IDM_TRAY_LIVE, IDM_TRAY_PTT, IDM_TRAY_QUIT, IDM_TRAY_RESET_BAR,
     IDM_TRAY_SETTINGS, IDM_TRAY_STOP, OverlayApp, TRAY_ICON_ID, WM_APP_TRAY,
 };
 
+fn mode_vi(mode: ControlMode) -> &'static str {
+    match mode {
+        ControlMode::Smart => "Thông minh",
+        ControlMode::Drive => "Tự lái",
+        ControlMode::Guide => "Hướng dẫn",
+    }
+}
+
+fn state_vi(state: OrchestratorState) -> &'static str {
+    match state {
+        OrchestratorState::Idle => "Sẵn sàng",
+        OrchestratorState::PttListening => "Đang nghe",
+        OrchestratorState::Planning => "Đang nghĩ",
+        OrchestratorState::Acting => "Đang thao tác",
+        OrchestratorState::Reviewing => "Chờ duyệt",
+        OrchestratorState::LiveActive => "Live",
+        OrchestratorState::Stopped => "Đã dừng",
+    }
+}
+
 impl OverlayApp {
     pub(super) fn register_tray_icon(&self) {
-        let tooltip = format!("Buddy (Mode={:?})", self.state.control_mode);
+        let tooltip = format!("Buddy ({})", mode_vi(self.state.control_mode));
         let wide_tip = to_wide(&tooltip);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -35,8 +57,9 @@ impl OverlayApp {
 
     pub(super) fn update_tray_tooltip(&self) {
         let tooltip = format!(
-            "Buddy (Mode={:?}, State={:?})",
-            self.state.control_mode, self.state.orch_state
+            "Buddy ({} · {})",
+            mode_vi(self.state.control_mode),
+            state_vi(self.state.orch_state)
         );
         let wide_tip = to_wide(&tooltip);
         let mut nid = NOTIFYICONDATAW {
@@ -72,19 +95,23 @@ impl OverlayApp {
         let mut pt = POINT::default();
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
 
-        let header_text = format!("Buddy v{} - {:?}", env!("CARGO_PKG_VERSION"), self.state.control_mode);
+        let header_text = format!(
+            "Buddy v{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            mode_vi(self.state.control_mode)
+        );
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_TRAY_HEADER, PCWSTR(to_wide(&header_text).as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_ASK, PCWSTR(to_wide("Ask Buddy...").as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_PTT, PCWSTR(to_wide("Push-to-Talk (Ctrl+Space)").as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_LIVE, PCWSTR(to_wide("Toggle Live (Ctrl+Shift+Space)").as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_STOP, PCWSTR(to_wide("Stop / Esc").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_ASK, PCWSTR(to_wide("Hỏi Buddy...").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_PTT, PCWSTR(to_wide("Nhấn để nói (Ctrl+Space)").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_LIVE, PCWSTR(to_wide("Bật/tắt Live (Ctrl+Shift+Space)").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_STOP, PCWSTR(to_wide("Dừng khẩn cấp (Esc)").as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, PCWSTR(to_wide("Settings...").as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_RESET_BAR, PCWSTR(to_wide("Center Bar").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, PCWSTR(to_wide("Cài đặt...").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_RESET_BAR, PCWSTR(to_wide("Đưa thanh về giữa").as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, PCWSTR(to_wide("Quit Buddy").as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, PCWSTR(to_wide("Thoát Buddy").as_ptr()));
 
             let _ = SetForegroundWindow(self.bar_hwnd);
             let _ = TrackPopupMenu(

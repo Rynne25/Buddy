@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 
 use crate::types::{ControlMode, OrchestratorState, SafetyPreset};
 
-use super::d2d::{RawEllipse, Vec2, d2d_draw_line, d2d_fill_ellipse, opensky_ridge, status_rgb};
+use super::d2d::{RawEllipse, Vec2, d2d_fill_ellipse, opensky_ridge, status_rgb};
 use super::{BarAction, HitButton, OverlayApp, SheetMode};
 
 impl OverlayApp {
@@ -30,27 +30,31 @@ impl OverlayApp {
             Ok(muted),
             Ok(hover_bg),
             Ok(active_bg),
+            Ok(active_border),
             Ok(stop_bg),
             Ok(stop_hover),
-            Ok(ice),
-            Ok(sky_deep),
-            Ok(sky_bright),
+            Ok(signal),
+            Ok(cloud_halo),
+            Ok(cloud_fill),
+            Ok(badge_bg),
         ) = (
             self.gpu.brush(1.0, 1.0, 1.0, 2.0 / 255.0),
-            self.gpu.brush(0.063, 0.110, 0.227, 0.96), // #101c3a surface-bottom
-            self.gpu.brush(0.133, 0.212, 0.373, 0.44), // #22365f surface-top sheen
-            self.gpu.brush(0.016, 0.063, 0.173, 0.90), // #04102c segmented well
-            self.gpu.brush(1.0, 1.0, 1.0, 0.16),       // translucent glass border
-            self.gpu.brush(1.0, 1.0, 1.0, 0.98),       // #ffffff
-            self.gpu.brush(0.827, 0.890, 0.980, 0.85), // #d3e3fa text-2
-            self.gpu.brush(1.0, 1.0, 1.0, 0.10),       // #ffffff1a fill
-            self.gpu.brush(1.0, 1.0, 1.0, 0.20),       // #ffffff33 fill-hover
-            self.gpu.brush(0.090, 0.388, 0.902, 0.96), // #1763e6 accent
-            self.gpu.brush(0.78, 0.22, 0.24, 0.88),    // muted stop pill
-            self.gpu.brush(0.95, 0.30, 0.30, 0.98),
-            self.gpu.brush(0.400, 0.843, 1.0, 0.95),   // #66d7ff ice
-            self.gpu.brush(0.043, 0.169, 0.420, 1.0),  // deep emblem sky
-            self.gpu.brush(0.149, 0.545, 1.0, 0.92),   // #268bff horizon glow
+            self.gpu.brush(0.043, 0.051, 0.059, 0.93), // #0b0d0f ITACHI graphite surface
+            self.gpu.brush(0.090, 0.110, 0.129, 0.34), // subtle top glass highlight
+            self.gpu.brush(0.027, 0.035, 0.043, 0.90), // #07090b recessed segmented well
+            self.gpu.brush(0.945, 0.965, 0.975, 0.15), // hairline ice border
+            self.gpu.brush(0.945, 0.965, 0.975, 0.96), // #f1f6f9 ice primary ink
+            self.gpu.brush(0.945, 0.965, 0.975, 0.66), // mist secondary ink
+            self.gpu.brush(0.945, 0.965, 0.975, 0.06), // calm unhovered pill
+            self.gpu.brush(0.945, 0.965, 0.975, 0.13), // hovered pill
+            self.gpu.brush(0.137, 0.173, 0.212, 0.95), // elevated active pill
+            self.gpu.brush(0.502, 0.859, 0.929, 0.52), // #80dbed optical signal outline
+            self.gpu.brush(0.180, 0.106, 0.118, 0.90), // calm dark stop fill
+            self.gpu.brush(0.450, 0.150, 0.165, 0.96), // stop hover
+            self.gpu.brush(0.502, 0.859, 0.929, 0.92), // #80dbed ITACHI cyan signal
+            self.gpu.brush(0.502, 0.859, 0.929, 0.18), // subtle cloud glow
+            self.gpu.brush(0.945, 0.965, 0.975, 0.92), // sculpted soft cloud body
+            self.gpu.brush(0.082, 0.098, 0.118, 0.96), // cloud capsule bg
         ) else {
             self.bar_layer.end_draw(&self.gpu);
             return;
@@ -64,20 +68,20 @@ impl OverlayApp {
         };
         let pill = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: 1.0,
-                top: 1.0,
-                right: w - 1.0,
-                bottom: h - 1.0,
+                left: 1.0 * s,
+                top: 1.0 * s,
+                right: w - 1.0 * s,
+                bottom: h - 1.0 * s,
             },
             radiusX: (h - 2.0) / 2.0,
             radiusY: (h - 2.0) / 2.0,
         };
         let sheen = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: 2.0,
-                top: 2.0,
-                right: w - 2.0,
-                bottom: h * 0.54,
+                left: 2.0 * s,
+                top: 2.0 * s,
+                right: w - 2.0 * s,
+                bottom: h * 0.48,
             },
             radiusX: (h - 4.0) / 2.2,
             radiusY: (h - 4.0) / 2.2,
@@ -89,70 +93,87 @@ impl OverlayApp {
             ctx.DrawRoundedRectangle(&pill, &border, 1.0 * s, None);
         }
 
-        // Opensky-inspired Buddy horizon emblem (26x26) on the left + animated state beacon.
+        // Minimalist Cloud emblem (28x26) in Graphite capsule + animated status beacon.
         let emb_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: 10.0 * s,
                 top: (h - 26.0 * s) / 2.0,
-                right: 36.0 * s,
+                right: 38.0 * s,
                 bottom: (h + 26.0 * s) / 2.0,
             },
-            radiusX: 9.0 * s,
-            radiusY: 9.0 * s,
+            radiusX: 11.0 * s,
+            radiusY: 11.0 * s,
         };
-        let emb_low = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 11.0 * s,
-                top: h / 2.0,
-                right: 35.0 * s,
-                bottom: (h + 24.0 * s) / 2.0,
+        let cx = 24.0 * s;
+        let cy = h / 2.0 + 1.0 * s;
+        let puff_center = RawEllipse {
+            point: Vec2 {
+                x: cx - 0.5 * s,
+                y: cy - 2.2 * s,
             },
-            radiusX: 6.0 * s,
-            radiusY: 6.0 * s,
+            radius_x: 4.5 * s,
+            radius_y: 4.3 * s,
+        };
+        let puff_left = RawEllipse {
+            point: Vec2 {
+                x: cx - 4.5 * s,
+                y: cy + 0.4 * s,
+            },
+            radius_x: 3.1 * s,
+            radius_y: 2.9 * s,
+        };
+        let puff_right = RawEllipse {
+            point: Vec2 {
+                x: cx + 3.9 * s,
+                y: cy + 0.8 * s,
+            },
+            radius_x: 2.7 * s,
+            radius_y: 2.5 * s,
+        };
+        let cloud_base = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 7.4 * s,
+                top: cy - 0.3 * s,
+                right: cx + 6.4 * s,
+                bottom: cy + 3.5 * s,
+            },
+            radiusX: 1.9 * s,
+            radiusY: 1.9 * s,
+        };
+        let cloud_glow = RawEllipse {
+            point: Vec2 {
+                x: cx,
+                y: cy - 0.5 * s,
+            },
+            radius_x: 9.2 * s,
+            radius_y: 6.2 * s,
         };
         unsafe {
-            ctx.FillRoundedRectangle(&emb_rr, &sky_deep);
-            ctx.FillRoundedRectangle(&emb_low, &sky_bright);
+            ctx.FillRoundedRectangle(&emb_rr, &badge_bg);
             ctx.DrawRoundedRectangle(&emb_rr, &border, 1.0 * s, None);
-            d2d_draw_line(
-                ctx,
-                Vec2 { x: 14.5 * s, y: h / 2.0 + 3.0 * s },
-                Vec2 { x: 20.5 * s, y: h / 2.0 - 4.5 * s },
-                &ice,
-                1.8 * s,
-            );
-            d2d_draw_line(
-                ctx,
-                Vec2 { x: 20.5 * s, y: h / 2.0 - 4.5 * s },
-                Vec2 { x: 26.5 * s, y: h / 2.0 + 1.5 * s },
-                &fg,
-                1.8 * s,
-            );
-            d2d_draw_line(
-                ctx,
-                Vec2 { x: 24.5 * s, y: h / 2.0 - 0.5 * s },
-                Vec2 { x: 31.5 * s, y: h / 2.0 + 3.0 * s },
-                &ice,
-                1.6 * s,
-            );
+            d2d_fill_ellipse(ctx, &cloud_glow, &cloud_halo);
+            d2d_fill_ellipse(ctx, &puff_left, &cloud_fill);
+            d2d_fill_ellipse(ctx, &puff_right, &cloud_fill);
+            d2d_fill_ellipse(ctx, &puff_center, &cloud_fill);
+            ctx.FillRoundedRectangle(&cloud_base, &cloud_fill);
         }
 
         let (dr, dg, db) = status_rgb(self.state.orch_state);
         if let (Ok(dot_halo), Ok(dot_brush)) = (
-            self.gpu.brush(dr, dg, db, 0.34),
+            self.gpu.brush(dr, dg, db, 0.36),
             self.gpu.brush(dr, dg, db, 1.0),
         ) {
-            let dot_x = 34.0 * s;
-            let dot_y = h / 2.0 + 9.0 * s;
+            let dot_x = 34.5 * s;
+            let dot_y = h / 2.0 + 8.5 * s;
             let halo = RawEllipse {
                 point: Vec2 { x: dot_x, y: dot_y },
-                radius_x: 5.8 * s,
-                radius_y: 5.8 * s,
+                radius_x: 5.5 * s,
+                radius_y: 5.5 * s,
             };
             let dot = RawEllipse {
                 point: Vec2 { x: dot_x, y: dot_y },
-                radius_x: 3.2 * s,
-                radius_y: 3.2 * s,
+                radius_x: 3.1 * s,
+                radius_y: 3.1 * s,
             };
             unsafe {
                 d2d_fill_ellipse(ctx, &halo, &dot_halo);
@@ -160,21 +181,16 @@ impl OverlayApp {
             }
         }
 
-        let show_wave = matches!(
+        let wave_active = matches!(
             self.state.orch_state,
             OrchestratorState::PttListening
                 | OrchestratorState::LiveActive
                 | OrchestratorState::Planning
         );
-        let status_right = if show_wave { 122.0 * s } else { 170.0 * s };
-        let short_status: String = self
-            .state
-            .status_text
-            .chars()
-            .take(if show_wave { 12 } else { 18 })
-            .collect();
+        let short_status: String = self.state.status_text.chars().take(15).collect();
+        let status_right = if wave_active { 126.0 * s } else { 172.0 * s };
         let status_rect = D2D_RECT_F {
-            left: 43.0 * s,
+            left: 46.0 * s,
             top: 0.0,
             right: status_right,
             bottom: h,
@@ -191,60 +207,48 @@ impl OverlayApp {
             );
         }
 
-        // Opensky 2-layer mountain-ridge waveform driven by actual mic RMS energy.
-        if show_wave {
-            let raw_level = self
+        if wave_active {
+            let mic_amp = self
                 .state
                 .mic_level_src
                 .as_ref()
-                .map(|a| f32::from_bits(a.load(Ordering::Acquire)))
+                .map(|src| f32::from_bits(src.load(Ordering::Relaxed)).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
-            let amp = if self.state.orch_state == OrchestratorState::Planning {
-                0.30
-            } else {
-                (raw_level * 9.5).clamp(0.10, 1.0)
+            let fallback_amp = match self.state.orch_state {
+                OrchestratorState::PttListening => 0.42,
+                OrchestratorState::LiveActive => 0.34,
+                OrchestratorState::Planning => 0.24,
+                _ => 0.0,
             };
-            let wave_x0 = 117.0 * s;
-            let wave_w = 52.0 * s;
-            let base_y = h - 9.0 * s;
-            let max_rise = 21.0 * s;
+            let amp = mic_amp.max(fallback_amp);
+            let wave_x0 = 128.0 * s;
+            let wave_w = 42.0 * s;
+            let mid_y = h * 0.50;
+            let max_half = 11.5 * s;
             let time = self.state.wave_phase;
-            let Ok(ice_fill) = self.gpu.brush(0.400, 0.843, 1.0, 0.36) else {
-                self.bar_layer.end_draw(&self.gpu);
-                return;
-            };
-            let Ok(white_fill) = self.gpu.brush(1.0, 1.0, 1.0, 0.90) else {
-                self.bar_layer.end_draw(&self.gpu);
-                return;
-            };
+            let bars = 12usize;
+            let bar_w = 2.0 * s;
+            let gap = (wave_w - (bars as f32) * bar_w) / (bars.saturating_sub(1) as f32);
 
-            let steps = 26usize;
-            let step_w = wave_w / steps as f32;
-            for (fill_brush, crest_brush, pace, stretch) in [
-                (&ice_fill, &ice, 1.7_f32, 1.10_f32),
-                (&white_fill, &fg, 1.0_f32, 0.84_f32),
-            ] {
-                let mut prev_pt: Option<Vec2> = None;
-                for i in 0..=steps {
-                    let u = i as f32 / steps as f32;
-                    let edge = (std::f32::consts::PI * u).sin();
-                    let peak = opensky_ridge(u * 4.5 + time / pace, 5.0 + pace * 9.0);
-                    let rise = edge * (1.8 + peak * (3.8 + amp * 17.0)) * stretch * s;
-                    let py = (base_y - rise.min(max_rise)).max(8.0 * s);
-                    let px = wave_x0 + u * wave_w;
-                    let slice = D2D_RECT_F {
-                        left: px - step_w * 0.52,
-                        top: py,
-                        right: px + step_w * 0.52,
-                        bottom: base_y,
-                    };
-                    unsafe {
-                        ctx.FillRectangle(&slice, fill_brush);
-                        if let Some(prev) = prev_pt {
-                            d2d_draw_line(ctx, prev, Vec2 { x: px, y: py }, crest_brush, 1.25 * s);
-                        }
-                    }
-                    prev_pt = Some(Vec2 { x: px, y: py });
+            for i in 0..bars {
+                let u = i as f32 / (bars - 1) as f32;
+                let edge = (std::f32::consts::PI * u).sin();
+                let ridge = opensky_ridge(u * 4.2 + time * 1.15, 3.0 + (i as f32) * 0.45);
+                let half_h = (1.6 + edge * (2.5 + ridge * (4.0 + amp * 13.0))).min(max_half);
+                let x = wave_x0 + (i as f32) * (bar_w + gap);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: mid_y - half_h,
+                        right: x + bar_w,
+                        bottom: mid_y + half_h,
+                    },
+                    radiusX: bar_w * 0.5,
+                    radiusY: bar_w * 0.5,
+                };
+                let brush = if i % 2 == 0 { &signal } else { &fg_dim };
+                unsafe {
+                    ctx.FillRoundedRectangle(&rr, brush);
                 }
             }
         }
@@ -253,54 +257,74 @@ impl OverlayApp {
         let btn_h = 26.0 * s;
         let btn_y = (h - btn_h) / 2.0;
 
-        // Segmented control capsule: Smart | Drive | Guide.
-        let seg_x = 175.0 * s;
-        let seg_w = 144.0 * s;
+        // Segmented control mode capsule (Tiếng Việt).
+        let seg_x = 176.0 * s;
+        let seg_w = 186.0 * s;
         let seg_well = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: seg_x,
-                top: btn_y - 2.0 * s,
+                top: btn_y,
                 right: seg_x + seg_w,
-                bottom: btn_y + btn_h + 2.0 * s,
+                bottom: btn_y + btn_h,
             },
-            radiusX: 14.0 * s,
-            radiusY: 14.0 * s,
+            radiusX: 13.0 * s,
+            radiusY: 13.0 * s,
         };
         unsafe {
             ctx.FillRoundedRectangle(&seg_well, &well_bg);
             ctx.DrawRoundedRectangle(&seg_well, &border, 1.0 * s, None);
         }
 
-        let ask_open = self
-            .sheet
-            .as_ref()
-            .is_some_and(|sh| sh.mode == SheetMode::Ask);
-        let seg_specs: [(&str, f32, BarAction, bool); 3] = [
-            ("Smart", 46.0, BarAction::Smart, self.state.control_mode == ControlMode::Smart),
-            ("Drive", 46.0, BarAction::Drive, self.state.control_mode == ControlMode::Drive),
-            ("Guide", 46.0, BarAction::Guide, self.state.control_mode == ControlMode::Guide),
+        let mode_specs: [(&str, f32, BarAction, bool); 3] = [
+            (
+                "Thông minh",
+                68.0,
+                BarAction::Smart,
+                self.state.control_mode == ControlMode::Smart,
+            ),
+            (
+                "Tự lái",
+                46.0,
+                BarAction::Drive,
+                self.state.control_mode == ControlMode::Drive,
+            ),
+            (
+                "Hướng dẫn",
+                66.0,
+                BarAction::Guide,
+                self.state.control_mode == ControlMode::Guide,
+            ),
         ];
         let mut sx = seg_x + 3.0 * s;
-        for (idx, (label, width_dip, action, active)) in seg_specs.into_iter().enumerate() {
+        for (idx, (label, width_dip, action, active)) in mode_specs.into_iter().enumerate() {
             let hovered = self.state.hovered_bar_btn == Some(idx);
             let rect = D2D_RECT_F {
                 left: sx,
-                top: btn_y,
+                top: btn_y + 2.5 * s,
                 right: sx + width_dip * s,
-                bottom: btn_y + btn_h,
+                bottom: btn_y + btn_h - 2.5 * s,
             };
             let rr = D2D1_ROUNDED_RECT {
                 rect,
-                radiusX: 11.5 * s,
-                radiusY: 11.5 * s,
+                radiusX: 10.5 * s,
+                radiusY: 10.5 * s,
             };
-            if active || hovered {
-                let fill = if active { &active_bg } else { &hover_bg };
-                unsafe { ctx.FillRoundedRectangle(&rr, fill) };
-            }
+            let fill = if active {
+                Some(&active_bg)
+            } else if hovered {
+                Some(&hover_bg)
+            } else {
+                None
+            };
             let text_brush = if active || hovered { &fg } else { &fg_dim };
             let wide: Vec<u16> = label.encode_utf16().collect();
             unsafe {
+                if let Some(brush) = fill {
+                    ctx.FillRoundedRectangle(&rr, brush);
+                }
+                if active {
+                    ctx.DrawRoundedRectangle(&rr, &active_border, 1.0 * s, None);
+                }
                 ctx.DrawText(
                     &wide,
                     &self.gpu.fmt_chip,
@@ -315,22 +339,23 @@ impl OverlayApp {
         }
 
         let mut x = seg_x + seg_w + 6.0 * s;
+        let ask_open = self.sheet.as_ref().is_some_and(|sh| sh.mode == SheetMode::Ask);
         let specs: [(&str, f32, BarAction, bool, bool); 5] = [
-            ("Ask", 40.0, BarAction::Ask, ask_open, false),
+            ("Hỏi", 38.0, BarAction::Ask, ask_open, false),
             (
                 if self.state.orch_state == OrchestratorState::PttListening {
-                    "Rec"
+                    "Thu..."
                 } else {
-                    "PTT"
+                    "Nói"
                 },
-                42.0,
+                40.0,
                 BarAction::Ptt,
                 self.state.orch_state == OrchestratorState::PttListening,
                 false,
             ),
-            ("Live", 42.0, BarAction::Live, self.state.live_active, false),
-            ("Stop", 46.0, BarAction::Stop, false, true),
-            ("Cfg", 38.0, BarAction::Settings, false, false),
+            ("Live", 38.0, BarAction::Live, self.state.live_active, false),
+            ("Dừng", 44.0, BarAction::Stop, false, true),
+            ("Cài đặt", 56.0, BarAction::Settings, false, false),
         ];
         for (offset, (label, width_dip, action, active, is_stop)) in specs.into_iter().enumerate() {
             let idx = offset + 3;
@@ -359,6 +384,9 @@ impl OverlayApp {
             let wide: Vec<u16> = label.encode_utf16().collect();
             unsafe {
                 ctx.FillRoundedRectangle(&rr, fill);
+                if active {
+                    ctx.DrawRoundedRectangle(&rr, &active_border, 1.0 * s, None);
+                }
                 ctx.DrawText(
                     &wide,
                     &self.gpu.fmt_chip,
@@ -372,24 +400,24 @@ impl OverlayApp {
             x += (width_dip + 5.0) * s;
         }
 
-        // Subtle safety preset badge on the far right so the user knows current autonomy at a glance.
-        let preset_badge = match self.state.safety_preset {
+        // Rightmost safety preset badge (C = Cẩn thận, CN = Cá nhân, TD = Tự do).
+        let badge = match self.state.safety_preset {
             SafetyPreset::Careful => "C",
-            SafetyPreset::Personal => "P",
-            SafetyPreset::Free => "F",
+            SafetyPreset::Personal => "CN",
+            SafetyPreset::Free => "TD",
         };
         let badge_rect = D2D_RECT_F {
-            left: x + 1.0 * s,
+            left: x,
             top: btn_y + 2.0 * s,
-            right: x + 23.0 * s,
+            right: x + 26.0 * s,
             bottom: btn_y + btn_h - 2.0 * s,
         };
         let badge_rr = D2D1_ROUNDED_RECT {
             rect: badge_rect,
-            radiusX: 9.0 * s,
-            radiusY: 9.0 * s,
+            radiusX: 8.5 * s,
+            radiusY: 8.5 * s,
         };
-        let badge_w: Vec<u16> = preset_badge.encode_utf16().collect();
+        let badge_w: Vec<u16> = badge.encode_utf16().collect();
         unsafe {
             ctx.FillRoundedRectangle(&badge_rr, &well_bg);
             ctx.DrawRoundedRectangle(&badge_rr, &border, 1.0 * s, None);
@@ -397,7 +425,7 @@ impl OverlayApp {
                 &badge_w,
                 &self.gpu.fmt_badge,
                 &badge_rect,
-                &fg_dim,
+                &signal,
                 Default::default(),
                 Default::default(),
             );
@@ -405,5 +433,4 @@ impl OverlayApp {
 
         self.bar_layer.end_draw(&self.gpu);
     }
-
 }

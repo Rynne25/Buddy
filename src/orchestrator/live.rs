@@ -60,18 +60,18 @@ impl Orchestrator {
     pub(super) async fn toggle_live(&mut self) {
         if self.live_session.is_some() {
             self.stop_live().await;
-            self.set_state(OrchestratorState::Idle, "Live off");
+            self.set_state(OrchestratorState::Idle, "Đã tắt Live");
             return;
         }
         if let Err(err) = self.start_live().await {
             warn!(%err, "failed to start Live mode");
-            self.set_state(OrchestratorState::Idle, format!("Live err: {err}"));
+            self.set_state(OrchestratorState::Idle, format!("Lỗi Live: {err}"));
         }
     }
 
     pub(super) async fn start_live(&mut self) -> Result<()> {
         self.abort_ptt();
-        self.set_state(OrchestratorState::LiveActive, "Connecting Live...");
+        self.set_state(OrchestratorState::LiveActive, "Đang kết nối Live...");
 
         let mut cfg = LiveConfig::live(self.config.model_live.clone());
         cfg.system_instruction = Some(system_prompt_bilingual(
@@ -160,7 +160,7 @@ impl Orchestrator {
             worker,
         });
         self.overlay.set_live(true);
-        self.set_state(OrchestratorState::LiveActive, "Live active (VI/EN)");
+        self.set_state(OrchestratorState::LiveActive, "Đang Live (VI/EN)");
         self.push_live_frame().await;
         Ok(())
     }
@@ -306,7 +306,7 @@ impl Orchestrator {
                 LiveEvent::Error(msg) => {
                     warn!(error = %msg, "Live session error");
                     self.stop_live().await;
-                    self.set_state(OrchestratorState::Idle, format!("Live err: {msg}"));
+                    self.set_state(OrchestratorState::Idle, format!("Lỗi Live: {msg}"));
                     return;
                 }
                 _ => {}

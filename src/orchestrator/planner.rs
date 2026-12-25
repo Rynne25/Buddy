@@ -8,7 +8,9 @@ use crate::ai::http::{PlanContent, PlanPart, PlanRequest};
 use crate::ai::{desktop_tool_declarations, parse_desktop_action, system_prompt_bilingual};
 use crate::config::save_config;
 use crate::fast_path::{FastCommand, parse as parse_fast_path};
-use crate::types::{DesktopAction, OrchestratorState, Origin, ReviewDecision, TaintState};
+use crate::types::{
+    ControlMode, DesktopAction, OrchestratorState, Origin, ReviewDecision, TaintState,
+};
 use crate::win::overlay::UiCommand;
 
 use super::helpers::prune_old_plan_screenshots;
@@ -36,7 +38,9 @@ impl Orchestrator {
                     if self.state != OrchestratorState::Stopped {
                         match outcome {
                             Ok(msg) => self.set_state(OrchestratorState::Idle, msg),
-                            Err(err) => self.set_state(OrchestratorState::Idle, format!("Err: {err}")),
+                            Err(err) => {
+                                self.set_state(OrchestratorState::Idle, format!("Lỗi: {err}"))
+                            }
                         }
                     }
                     return;
@@ -45,7 +49,12 @@ impl Orchestrator {
                     self.config.control_mode = mode;
                     self.overlay.set_mode(mode);
                     let _ = save_config(&self.config);
-                    self.set_state(OrchestratorState::Idle, format!("Mode: {mode:?}"));
+                    let mode_vi = match mode {
+                        ControlMode::Smart => "Thông minh",
+                        ControlMode::Drive => "Tự lái",
+                        ControlMode::Guide => "Hướng dẫn",
+                    };
+                    self.set_state(OrchestratorState::Idle, format!("Chế độ: {mode_vi}"));
                     return;
                 }
                 FastCommand::ToggleLive => {
@@ -58,7 +67,7 @@ impl Orchestrator {
                 }
                 FastCommand::Resume => {
                     self.cancel_flag.store(false, Ordering::SeqCst);
-                    self.set_state(OrchestratorState::Idle, "Resumed");
+                    self.set_state(OrchestratorState::Idle, "Tiếp tục");
                     return;
                 }
                 FastCommand::ConsentAllow => {
@@ -76,7 +85,7 @@ impl Orchestrator {
                 FastCommand::ShowHelp => {
                     self.set_state(
                         OrchestratorState::Idle,
-                        "Try: mở notepad | cuộn xuống | chụp màn hình | Ctrl+Space",
+                        "Thử: mở notepad | cuộn xuống | chụp màn hình | Ctrl+Space",
                     );
                     return;
                 }
@@ -96,12 +105,15 @@ impl Orchestrator {
 
     pub(super) async fn run_plan_loop(&mut self, goal: &str, origin: Origin) {
         self.cancel_flag.store(false, Ordering::SeqCst);
-        self.set_state(OrchestratorState::Planning, "Thinking...");
+        self.set_state(OrchestratorState::Planning, "Đang suy nghĩ...");
 
         let frame = match self.capture_screen() {
             Ok(f) => f,
             Err(err) => {
-                self.set_state(OrchestratorState::Idle, format!("Capture err: {err}"));
+                self.set_state(
+                    OrchestratorState::Idle,
+                    format!("Lỗi chụp màn hình: {err}"),
+                );
                 return;
             }
         };
@@ -148,7 +160,10 @@ impl Orchestrator {
                                 Ok(r) => break r,
                                 Err(err) => {
                                     warn!(%err, "planner failed");
-                                    self.set_state(OrchestratorState::Idle, format!("AI err: {err}"));
+                                    self.set_state(
+                                        OrchestratorState::Idle,
+                                        format!("Lỗi AI: {err}"),
+                                    );
                                     return;
                                 }
                             }
@@ -247,7 +262,7 @@ impl Orchestrator {
                 self.speak_tts(&text).await;
             }
         } else {
-            self.set_state(OrchestratorState::Idle, "Done");
+            self.set_state(OrchestratorState::Idle, "Xong");
         }
     }
 

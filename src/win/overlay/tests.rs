@@ -8,7 +8,7 @@ fn overlay_state_defaults_match_buddy_policy() {
     assert_eq!(s.control_mode, ControlMode::Smart);
     assert_eq!(s.voice_mode, VoiceMode::PushToTalk);
     assert_eq!(s.safety_preset, SafetyPreset::Personal);
-    assert_eq!(s.status_text, "Idle");
+    assert_eq!(s.status_text, "Sẵn sàng");
     assert!(!s.cursor_visible);
     assert!(s.target_mark.is_none());
     assert!(s.target_mark_started.is_none());
@@ -32,15 +32,15 @@ fn opensky_ridge_is_bounded_and_varies() {
 
 #[test]
 fn reply_sheet_auto_opens_for_long_replies_and_errors_only() {
-    assert!(!should_auto_show_reply_sheet(OrchestratorState::Idle, "Idle"));
-    assert!(!should_auto_show_reply_sheet(OrchestratorState::Idle, "Done"));
+    assert!(!should_auto_show_reply_sheet(OrchestratorState::Idle, "Sẵn sàng"));
+    assert!(!should_auto_show_reply_sheet(OrchestratorState::Idle, "Xong"));
     assert!(!should_auto_show_reply_sheet(
         OrchestratorState::Idle,
-        "Mode: Guide (Smart)"
+        "Chế độ: Thông minh"
     ));
     assert!(!should_auto_show_reply_sheet(
         OrchestratorState::Idle,
-        "Stopped (ui_stop_button)"
+        "Đã dừng (ui_stop_button)"
     ));
     assert!(!should_auto_show_reply_sheet(
         OrchestratorState::Stopped,

@@ -163,7 +163,7 @@ pub fn show_consent_modal_with_external(
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
-            w!("Buddy Review"),
+            w!("Buddy · Xác nhận hành động"),
             WS_POPUP | WS_CLIPCHILDREN,
             pos_x,
             pos_y,
@@ -212,10 +212,10 @@ pub fn show_consent_modal_with_external(
         )
     };
 
-    // Opensky header: Buddy badge (painted) + "Waiting for you" + countdown + Stop icon.
+    // ITACHI header: Cloud badge (painted) + waiting status + countdown + Stop icon.
     state.waiting_hwnd = add_static(
         hwnd,
-        "Waiting for you",
+        "Đang chờ bạn xác nhận",
         px(48.0),
         px(13.0),
         inner_w - px(120.0),
@@ -235,7 +235,7 @@ pub fn show_consent_modal_with_external(
     );
     state.stop_hwnd = add_button(
         hwnd,
-        "Stop",
+        "Dừng",
         CtrlRect {
             x: win_w - px(42.0),
             y: px(8.0),
@@ -322,7 +322,7 @@ pub fn show_consent_modal_with_external(
     let _ = unsafe { EnableWindow(state.allow_hwnd, false) };
 
     let initial_hint = if state.gate.requires_scroll {
-        "Scroll payload to the bottom first"
+        "Cuộn hết nội dung bên dưới trước khi cho phép"
     } else {
         copy.hint.as_str()
     };

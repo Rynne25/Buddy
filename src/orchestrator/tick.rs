@@ -38,7 +38,7 @@ impl Orchestrator {
                         && let Err(err) = self.start_ptt().await
                     {
                         warn!(%err, "failed to start PTT");
-                        self.set_state(OrchestratorState::Idle, format!("Mic err: {err}"));
+                        self.set_state(OrchestratorState::Idle, format!("Lỗi mic: {err}"));
                     }
                 }
                 HotkeyEvent::PttUp => {
@@ -80,7 +80,7 @@ impl Orchestrator {
                         && self.pending_ptt.is_none()
                         && let Err(err) = self.start_ptt().await
                     {
-                        self.set_state(OrchestratorState::Idle, format!("Mic err: {err}"));
+                        self.set_state(OrchestratorState::Idle, format!("Lỗi mic: {err}"));
                     }
                 }
                 UiCommand::StopAll => {
@@ -177,7 +177,7 @@ impl Orchestrator {
                 info!("Live session idle timeout reached; closing");
                 self.stop_live().await;
                 self.revert_free_preset("live_idle_timeout");
-                self.set_state(OrchestratorState::Idle, "Live idle timeout");
+                self.set_state(OrchestratorState::Idle, "Live hết giờ chờ");
             } else {
                 self.poll_live_events().await;
             }
