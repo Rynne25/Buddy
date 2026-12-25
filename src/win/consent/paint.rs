@@ -16,7 +16,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::types::{Bgra, RectPx};
 
-use super::dialog::ModalState;
+use super::wndproc::ModalState;
 use super::{
     BG_COLOR, BORDER_COLOR, CtrlRect, ID_ALLOW, ID_DENY, ID_STOP, PANEL_COLOR, SKY_COLOR, STOP_BG,
     STOP_FG, SURFACE_TOP_COLOR, TEXT_LIGHT, TEXT_MUTED,

@@ -1,6 +1,8 @@
 pub mod approval;
+mod classify;
 mod gate;
 pub mod keywords;
+mod chords;
 mod rules;
 pub mod shell;
 
@@ -14,8 +16,9 @@ pub use keywords::{
     is_benign_ui_nav_label, max_risk, normalize_vi_en, normalize_vi_en_pair, risk_rank,
     strip_invisible,
 };
+pub use chords::HeldTracker;
 pub use rules::{
-    HeldTracker, is_file_manager, is_mail_client, is_messenger, is_password_manager_exe,
+    is_file_manager, is_mail_client, is_messenger, is_password_manager_exe,
     is_terminal_or_ide,
 };
 pub use shell::{

@@ -1,4 +1,6 @@
-use windows::Win32::UI::Accessibility::{UIA_ButtonControlTypeId, UIA_EditControlTypeId};
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
+};
 
 use crate::types::{AxNode, RectPx};
 

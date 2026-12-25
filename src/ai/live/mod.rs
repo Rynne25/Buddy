@@ -1,3 +1,4 @@
+mod client;
 mod protocol;
 mod session;
 
@@ -5,7 +6,8 @@ mod session;
 mod tests;
 
 pub use protocol::{build_setup_json, is_duplex_model, parse_server_payload};
-pub use session::{LiveClient, LiveSession};
+pub use client::LiveClient;
+pub use session::LiveSession;
 
 use std::time::{Duration, Instant};
 

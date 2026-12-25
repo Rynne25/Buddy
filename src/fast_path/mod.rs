@@ -1,5 +1,6 @@
 mod commands;
 mod normalize;
+mod pointer;
 
 #[cfg(test)]
 mod tests;
@@ -9,9 +10,9 @@ use std::time::{Duration, Instant};
 use crate::safety::{normalize_vi_en_pair, strip_invisible};
 use crate::types::{ControlMode, DesktopAction};
 
-use commands::{
+use commands::{parse_shortcut_command, parse_system_command};
+use pointer::{
     extract_type_payload, parse_click_command, parse_open_app, parse_scroll_command,
-    parse_shortcut_command, parse_system_command,
 };
 use normalize::{
     has_clause_joiner, has_clause_separator, is_stop_command, strip_polite_affixes,

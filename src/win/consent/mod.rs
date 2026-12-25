@@ -1,6 +1,7 @@
 mod dialog;
 mod gate;
 mod paint;
+mod wndproc;
 
 #[cfg(test)]
 mod tests;

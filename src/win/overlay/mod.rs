@@ -1,9 +1,14 @@
 mod app;
+mod app_loop;
+mod bar_events;
 mod d2d;
+mod d2d_draw;
 mod render_bar;
 mod render_overlay;
 mod settings;
+mod settings_window;
 mod sheet;
+mod sheet_window;
 mod tray;
 mod win32_ui;
 

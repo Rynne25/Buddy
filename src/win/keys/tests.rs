@@ -1,4 +1,7 @@
-use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_UNICODE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    KEYEVENTF_UNICODE, VK_DELETE, VK_ESCAPE, VK_F1, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_NEXT, VK_RETURN, VK_SPACE, VK_TAB, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+};
 
 use super::*;
 
